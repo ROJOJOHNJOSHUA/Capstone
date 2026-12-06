@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import DocumentUpload from "./DocumentUpload";
+import useParishSchedules from "../../hooks/useParishSchedules";
 import {
   checkAvailability,
   checkMonthlyAvailability,
@@ -9,7 +10,6 @@ import {
 } from "../../services/api";
 import {
   SERVICE_LABELS,
-  SERVICE_SCHEDULE,
   SERVICE_REQUIREMENTS,
   SERVICE_TYPES,
   PARISH_LOCATION,
@@ -118,6 +118,7 @@ export default function FuneralReservationForm({
   onSubmitted,
   onServiceChange,
 }) {
+  const parishSchedules = useParishSchedules();
   const [step, setStep] = useState(0);
   const [details, setDetails] = useState({
     deceased_name: "",
@@ -148,7 +149,6 @@ export default function FuneralReservationForm({
   const [slots, setSlots] = useState([]);
   const [requirements, setRequirements] = useState([]);
   const [files, setFiles] = useState({});
-  const [requirementsToBeFollowed, setRequirementsToBeFollowed] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -229,15 +229,6 @@ export default function FuneralReservationForm({
       return "Please select an available funeral date and time.";
     if (step === 4 && !slots.some((slot) => slot.time === time && slot.status === "available"))
       return "Please select an available funeral time slot.";
-    if (step === 5) {
-      const missing = activeRequirements.filter(
-        (item) => item.required && !files[item.type],
-      );
-      if (missing.length && !requirementsToBeFollowed)
-        return `Please upload: ${missing
-          .map((item) => item.name)
-          .join(", ")}, or check "Requirements to be followed".`;
-    }
     return "";
   };
   const next = () => {
@@ -269,7 +260,6 @@ export default function FuneralReservationForm({
           details.funeral_service === "Other"
             ? details.funeral_service_other
             : details.funeral_service,
-        requirements_to_be_followed: requirementsToBeFollowed,
       };
       const response = await createReservation({
         service_type: "Funeral",
@@ -278,7 +268,7 @@ export default function FuneralReservationForm({
         serviceDetails,
         requirements: `Funeral reservation for ${details.deceased_name}`,
       });
-      await Promise.all(
+      const uploadResults = await Promise.allSettled(
         Object.entries(files).map(([type, file]) => {
           const data = new FormData();
           data.append("reservation_id", response.data.id);
@@ -287,7 +277,12 @@ export default function FuneralReservationForm({
           return uploadReservationDocument(data);
         }),
       );
-      onSubmitted();
+      const failedUploads = uploadResults.filter((result) => result.status === "rejected");
+      onSubmitted(
+        failedUploads.length
+          ? "Funeral reservation automatically approved. Some documents could not be uploaded; use Upload Requirements in reservation details to submit them."
+          : "Funeral reservation automatically approved. Payment confirmation remains subject to parish office review.",
+      );
       onClose();
     } catch (requestError) {
       setError(
@@ -436,7 +431,7 @@ export default function FuneralReservationForm({
                 <span className="font-semibold text-[#0f2337]">
                   Parish schedule:
                 </span>{" "}
-                {SERVICE_SCHEDULE.Funeral}
+                {parishSchedules.loading ? "Loading…" : parishSchedules.error ? `Schedule information unavailable: ${parishSchedules.error}` : parishSchedules.getScheduleText("Funeral")}
               </div>
               <div>
                 <span className="font-semibold text-[#0f2337]">
@@ -497,7 +492,11 @@ export default function FuneralReservationForm({
                   ([key, label, type]) => (
                     <div
                       key={key}
-                      className={type === "textarea" ? "sm:col-span-2" : ""}
+                      className={
+                        type === "textarea" || key === "kalot_pancheon"
+                          ? "sm:col-span-2"
+                          : ""
+                      }
                     >
                       {input(key, label, type, cemeteryDetails[key], (value) =>
                         updateCemetery(key, value),
@@ -652,29 +651,13 @@ export default function FuneralReservationForm({
         )}
         {step === 5 && (
           <div className="space-y-4">
+            <p className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-slate-700">
+              You may proceed with your funeral reservation even if your documentary requirements are incomplete. However, all applicable requirements must be submitted before the funeral service.
+            </p>
             <DocumentUpload
               requirements={activeRequirements}
               onFilesChange={setFiles}
             />
-            <label className="flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-slate-700">
-              <input
-                type="checkbox"
-                checked={requirementsToBeFollowed}
-                onChange={(event) =>
-                  setRequirementsToBeFollowed(event.target.checked)
-                }
-                className="mt-1 h-4 w-4 rounded border-slate-300 text-[#0f2337] focus:ring-[#0f2337]"
-              />
-              <span>
-                <span className="font-medium text-[#0f2337]">
-                  Requirements to be followed
-                </span>
-                <span className="mt-1 block text-xs text-slate-600">
-                  Check this box if you understand and agree to follow the funeral
-                  requirements and submit without uploading the documents now.
-                </span>
-              </span>
-            </label>
           </div>
         )}
         {step === 6 && (
@@ -756,7 +739,7 @@ export default function FuneralReservationForm({
             <ul className="space-y-2 text-sm text-[#514638]">
               <li>• Enter the deceased and cemetery details.</li>
               <li>• Add funeral service and schedule information.</li>
-              <li>• Upload the required documents.</li>
+              <li>• Upload requirements now or after approval, before the funeral service.</li>
               <li>• Review and submit your reservation request.</li>
             </ul>
           </div>

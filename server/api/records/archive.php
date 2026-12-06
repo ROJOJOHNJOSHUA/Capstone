@@ -5,6 +5,7 @@ require_once __DIR__ . '/../../config/database.php';
 require_once __DIR__ . '/../../utils/response.php';
 require_once __DIR__ . '/../../utils/upload.php';
 require_once __DIR__ . '/../../utils/reservation_details_pdf.php';
+require_once __DIR__ . '/../../utils/documents.php';
 require_once __DIR__ . '/../../middleware/auth.php';
 require_once __DIR__ . '/../../utils/system_logs.php';
 
@@ -136,6 +137,13 @@ function getReservationRecordDetail(PDO $db, int $reservationId): array
     $reservation = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$reservation) {
         errorResponse('Reservation record not found.', 404);
+    }
+    $serviceDetails = json_decode((string) ($reservation['service_details'] ?? ''), true);
+    if (is_array($serviceDetails)) {
+        $reservation['service_details'] = json_encode(
+            stripReservationInternalDetails($serviceDetails),
+            JSON_UNESCAPED_UNICODE
+        );
     }
     ensureReservationDetailsPdf($db, $reservationId, __DIR__ . '/../../uploads');
 

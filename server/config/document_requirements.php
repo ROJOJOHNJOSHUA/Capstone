@@ -27,9 +27,14 @@ return [
             'type' => 'sponsor_baptismal_certificate',
         ],
         [
-            'name' => 'Birth Certificate',
+            'name' => "Mother's Birth Certificate",
             'required' => true,
-            'type' => 'birth_certificate',
+            'type' => 'mother_birth_certificate',
+        ],
+        [
+            'name' => "Father's Birth Certificate",
+            'required' => true,
+            'type' => 'father_birth_certificate',
         ],
         [
             'name' => 'Permit of Home Church (Optional only if you are not a resident of Putiao, Pilar)',
@@ -40,19 +45,44 @@ return [
 
     'Marriage' => [
         [
-            'name' => 'CENOMAR',
+            'name' => "Bride's Birth Certificate",
             'required' => true,
-            'type' => 'cenomar',
+            'type' => 'bride_birth_certificate',
         ],
         [
-            'name' => 'Baptismal Certificate',
+            'name' => "Bride's CENOMAR",
             'required' => true,
-            'type' => 'baptismal_certificate',
+            'type' => 'bride_cenomar',
         ],
         [
-            'name' => 'Confirmation Certificate',
+            'name' => "Bride's Baptismal Certificate",
             'required' => true,
-            'type' => 'confirmation_certificate',
+            'type' => 'bride_baptismal_certificate',
+        ],
+        [
+            'name' => "Bride's Confirmation Certificate",
+            'required' => true,
+            'type' => 'bride_confirmation_certificate',
+        ],
+        [
+            'name' => "Groom's Birth Certificate",
+            'required' => true,
+            'type' => 'groom_birth_certificate',
+        ],
+        [
+            'name' => "Groom's CENOMAR",
+            'required' => true,
+            'type' => 'groom_cenomar',
+        ],
+        [
+            'name' => "Groom's Baptismal Certificate",
+            'required' => true,
+            'type' => 'groom_baptismal_certificate',
+        ],
+        [
+            'name' => "Groom's Confirmation Certificate",
+            'required' => true,
+            'type' => 'groom_confirmation_certificate',
         ],
         [
             'name' => 'Marriage Certificate of Sponsor',

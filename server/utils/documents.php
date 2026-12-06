@@ -41,6 +41,14 @@ function isRequiredDocument(string $serviceType, string $documentType): bool
             return $doc['required'] ?? false;
         }
     }
+
+    if ($serviceType === 'Marriage' && in_array($documentType, [
+        'cenomar',
+        'baptismal_certificate',
+        'confirmation_certificate',
+    ], true)) {
+        return true;
+    }
     
     return false;
 }
@@ -212,6 +220,16 @@ function getDocumentTypeName(string $serviceType, string $documentType): string
             return $doc['name'];
         }
     }
+
+    $legacyMarriageNames = [
+        'shared_confirmation_certificate' => 'Shared Confirmation Certificate',
+        'cenomar' => 'CENOMAR',
+        'baptismal_certificate' => 'Baptismal Certificate',
+        'confirmation_certificate' => 'Confirmation Certificate',
+    ];
+    if ($serviceType === 'Marriage' && isset($legacyMarriageNames[$documentType])) {
+        return $legacyMarriageNames[$documentType];
+    }
     
     return $documentType;
 }
@@ -238,7 +256,16 @@ function getDocumentTypesForService(string $serviceType): array
  */
 function documentTypeExists(string $serviceType, string $documentType): bool
 {
-    return in_array($documentType, getDocumentTypesForService($serviceType), true);
+    if (in_array($documentType, getDocumentTypesForService($serviceType), true)) {
+        return true;
+    }
+
+    return $serviceType === 'Marriage' && in_array($documentType, [
+        'shared_confirmation_certificate',
+        'cenomar',
+        'baptismal_certificate',
+        'confirmation_certificate',
+    ], true);
 }
 
 /**
@@ -258,6 +285,8 @@ function getReservationDocumentSummary(PDO $db, int $reservationId, string $serv
     if ($totalRequired === 0) {
         return [
             'total_required' => 0,
+            'required_types' => [],
+            'automatic_revalidation_supported' => $serviceType !== 'Marriage',
             'uploaded' => 0,
             'verified' => 0,
             'rejected' => 0,
@@ -268,6 +297,10 @@ function getReservationDocumentSummary(PDO $db, int $reservationId, string $serv
     }
     
     $requiredTypeList = array_column($requiredTypes, 'type');
+    $currentRequiredTypes = array_values(array_column(
+        array_filter(getDocumentRequirements($serviceType), static fn(array $document): bool => !empty($document['required'])),
+        'type'
+    ));
     
     $stmt = $db->prepare(
         'SELECT document_type, status FROM reservation_documents WHERE reservation_id = ?'
@@ -302,15 +335,22 @@ function getReservationDocumentSummary(PDO $db, int $reservationId, string $serv
 
     $missingTypes = array_diff($requiredTypeList, $uploadedRequiredTypes);
     $missingCount = count($missingTypes);
+    $uniqueUploadedCount = count(array_unique($uploadedRequiredTypes));
+    $uploadOnlyRequirements = $serviceType === 'Baptism';
+    $complete = $missingCount === 0
+        && $rejectedCount === 0
+        && ($uploadOnlyRequirements || $verifiedCount === $totalRequired);
 
     return [
         'total_required' => $totalRequired,
-        'uploaded' => count(array_unique($uploadedRequiredTypes)),
+        'required_types' => $requiredTypeList,
+        'automatic_revalidation_supported' => $serviceType !== 'Marriage' || $requiredTypeList === $currentRequiredTypes,
+        'uploaded' => $uniqueUploadedCount,
         'verified' => $verifiedCount,
         'rejected' => $rejectedCount,
         'pending' => $pendingCount,
         'missing' => $missingCount,
-        'complete' => ($verifiedCount === $totalRequired && $rejectedCount === 0 && $missingCount === 0),
+        'complete' => $complete,
         'missing_types' => array_values($missingTypes),
     ];
 }
@@ -318,6 +358,58 @@ function getReservationDocumentSummary(PDO $db, int $reservationId, string $serv
 function getReservationDocumentRequirements(PDO $db, int $reservationId, string $serviceType): array
 {
     $requirements = getDocumentRequirements($serviceType);
+    if ($serviceType === 'Marriage') {
+        $stmt = $db->prepare('SELECT service_details FROM reservations WHERE id = ? LIMIT 1');
+        $stmt->execute([$reservationId]);
+        $details = json_decode((string) ($stmt->fetchColumn() ?: ''), true);
+        $ocrVersion = is_array($details) ? (int) ($details['marriage_birth_certificate_ocr_version'] ?? 0) : 0;
+        $requirementsVersion = is_array($details)
+            ? (int) ($details['marriage_requirements_version'] ?? ($ocrVersion > 0 ? 1 : 0))
+            : 0;
+
+        if ($requirementsVersion === 0) {
+            return [
+                ['name' => 'CENOMAR', 'required' => true, 'type' => 'cenomar'],
+                ['name' => 'Baptismal Certificate', 'required' => true, 'type' => 'baptismal_certificate'],
+                ['name' => 'Confirmation Certificate', 'required' => true, 'type' => 'confirmation_certificate'],
+                ['name' => 'Marriage Certificate of Sponsor', 'required' => true, 'type' => 'marriage_certificate_of_sponsor'],
+                ['name' => 'Pre-Cana Seminar Certificate', 'required' => true, 'type' => 'pre_cana_certificate'],
+            ];
+        }
+
+        if ($requirementsVersion === 1) {
+            $birthCertificates = array_values(array_filter(
+                $requirements,
+                static fn(array $requirement): bool => in_array(
+                    $requirement['type'],
+                    ['bride_birth_certificate', 'groom_birth_certificate'],
+                    true
+                )
+            ));
+            return array_merge($birthCertificates, [
+                ['name' => 'CENOMAR', 'required' => true, 'type' => 'cenomar'],
+                ['name' => 'Baptismal Certificate', 'required' => true, 'type' => 'baptismal_certificate'],
+                ['name' => 'Confirmation Certificate', 'required' => true, 'type' => 'confirmation_certificate'],
+                ['name' => 'Marriage Certificate of Sponsor', 'required' => true, 'type' => 'marriage_certificate_of_sponsor'],
+                ['name' => 'Pre-Cana Seminar Certificate', 'required' => true, 'type' => 'pre_cana_certificate'],
+            ]);
+        }
+
+        if ($requirementsVersion === 2) {
+            return array_merge(
+                array_slice($requirements, 0, 8),
+                [[
+                    'name' => 'Shared Confirmation Certificate',
+                    'required' => true,
+                    'type' => 'shared_confirmation_certificate',
+                ]],
+                array_slice($requirements, 8)
+            );
+        }
+
+        return $requirements;
+    }
+
     if ($serviceType !== 'Funeral') {
         return $requirements;
     }
@@ -333,6 +425,13 @@ function getReservationDocumentRequirements(PDO $db, int $reservationId, string 
         }
         return $requirement;
     }, $requirements);
+}
+
+function stripReservationInternalDetails(array $details): array
+{
+    unset($details['marriage_birth_certificate_ocr_version']);
+    unset($details['marriage_requirements_version']);
+    return $details;
 }
 
 /**
@@ -365,5 +464,6 @@ function calculateDocumentProgress(PDO $db, int $reservationId, string $serviceT
         return 100;
     }
     
-    return (int) (($summary['verified'] / $summary['total_required']) * 100);
+    $completedDocuments = $serviceType === 'Baptism' ? $summary['uploaded'] : $summary['verified'];
+    return (int) (($completedDocuments / $summary['total_required']) * 100);
 }

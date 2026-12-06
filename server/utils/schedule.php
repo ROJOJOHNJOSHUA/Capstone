@@ -47,6 +47,16 @@ function uniqueNormalizedTimes(array $times): array
     return array_values(array_unique($normalized));
 }
 
+function appointmentSlotIsInFuture(string $date, string $time, ?DateTimeImmutable $now = null): bool
+{
+    $slotAt = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', "$date $time", parishTimezone());
+    if ($slotAt === false) {
+        return false;
+    }
+
+    return $slotAt > ($now ?? parishNow())->setTimezone(parishTimezone());
+}
+
 /**
  * Remove slots that have already started on the current parish day.
  *
@@ -67,21 +77,6 @@ function filterPastAppointmentSlots(string $date, array $slots): array
         }
 
         return $slotAt > $now;
-    }));
-}
-
-/**
- * Keep appointment slots bookable only when they start at least two hours from now.
- *
- * @param array<int, string> $slots Times in HH:MM:SS
- * @return array<int, string>
- */
-function filterAppointmentLeadTimeSlots(string $date, array $slots): array
-{
-    $cutoff = parishNow()->modify('+2 hours');
-    return array_values(array_filter($slots, static function (string $slot) use ($date, $cutoff): bool {
-        $slotAt = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', "$date $slot", parishTimezone());
-        return $slotAt !== false && $slotAt >= $cutoff;
     }));
 }
 
@@ -114,19 +109,26 @@ function reservationTimePriestPeriod(string $time): string
     return $hour < 12 ? 'morning' : 'afternoon';
 }
 
-function sharedPriestConflictPeriodsForDate(PDO $db, string $date): array
+function sharedPriestConflictPeriodsForDate(PDO $db, string $date, string $requestedServiceType = ''): array
 {
     $periods = ['morning' => false, 'afternoon' => false];
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
         return $periods;
     }
 
+    $sameBaptismFilter = $requestedServiceType === 'Baptism'
+        ? " AND service_type <> 'Baptism'"
+        : '';
     $stmt = $db->prepare(
         "SELECT reservation_time
          FROM reservations
          WHERE reservation_date = ?
            AND service_type IN ('Marriage', 'Funeral', 'Baptism', 'Private Mass')
-           AND status IN ('Pending', 'Under Review', 'Approved')"
+           {$sameBaptismFilter}
+           AND (
+               status IN ('Pending', 'Under Review', 'Approved')
+               OR (service_type IN ('Funeral', 'Baptism', 'Private Mass') AND status = 'Paid')
+           )"
     );
     $stmt->execute([$date]);
 
@@ -299,12 +301,11 @@ function allowedAppointmentSlots(string $date): array
  * @param array<int, string> $bookedTimes
  * @return array{slots: array<int, string>, available: array<int, string>, booked: array<int, string>}
  */
-function appointmentSlotsForDate(string $date, array $bookedTimes = []): array
+function appointmentSlotsForDate(string $date, array $bookedTimes = [], ?DateTimeImmutable $now = null): array
 {
     $allowedSlots = allowedAppointmentSlots($date);
     $bookedLookup = array_fill_keys(uniqueNormalizedTimes($bookedTimes), true);
-    $now = parishNow();
-    $cutoff = $now->modify('+2 hours');
+    $now = ($now ?? parishNow())->setTimezone(parishTimezone());
     $slots = [];
 
     foreach ($allowedSlots as $time) {
@@ -313,8 +314,6 @@ function appointmentSlotsForDate(string $date, array $bookedTimes = []): array
             $status = 'booked';
         } elseif ($slotAt === false || $slotAt <= $now) {
             $status = 'past';
-        } elseif ($slotAt < $cutoff) {
-            $status = 'too_soon';
         } else {
             $status = 'available';
         }
@@ -335,7 +334,7 @@ function appointmentSlotsForDate(string $date, array $bookedTimes = []): array
  * @param array<int, string> $bookedTimes Times already booked at this date (HH:MM:SS)
  * @return array{status: string, available_count: int, total_slots: int}
  */
-function appointmentDateAvailability(string $date, array $bookedTimes = []): array
+function appointmentDateAvailability(string $date, array $bookedTimes = [], ?DateTimeImmutable $now = null): array
 {
     $d = parseIsoDate($date);
     if (!$d) {
@@ -347,19 +346,20 @@ function appointmentDateAvailability(string $date, array $bookedTimes = []): arr
         return ['status' => 'unavailable', 'available_count' => 0, 'total_slots' => 0];
     }
 
-    $today = parishToday()->format('Y-m-d');
+    $now = ($now ?? parishNow())->setTimezone(parishTimezone());
+    $today = $now->format('Y-m-d');
     if ($date < $today) {
         return ['status' => 'past', 'available_count' => 0, 'total_slots' => 0];
     }
 
-    $slotInfo = appointmentSlotsForDate($date, $bookedTimes);
+    $slotInfo = appointmentSlotsForDate($date, $bookedTimes, $now);
     if ($slotInfo['slots'] === []) {
         return ['status' => 'unavailable', 'available_count' => 0, 'total_slots' => 0];
     }
 
     $hasViewableFutureSlot = count(array_filter(
         $slotInfo['slots'],
-        static fn(array $slot): bool => in_array($slot['status'], ['available', 'too_soon'], true)
+        static fn(array $slot): bool => $slot['status'] === 'available'
     )) > 0;
     $hasUnbookedSlot = count(array_filter(
         $slotInfo['slots'],

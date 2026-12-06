@@ -1,5 +1,10 @@
 import axios from 'axios';
 import { API_BASE } from '../utils/constants';
+import {
+  createOcrSubmissionId,
+  parseAzureBirthCertificateAnalysis,
+  prepareBirthCertificateForAzure,
+} from '../utils/birthCertificateOcr';
 
 const api = axios.create({
   baseURL: API_BASE,
@@ -124,6 +129,331 @@ export const createReservation = (data) => data instanceof FormData
   : api.post('/reservations/index.php', JSON.stringify(data), {
       headers: { 'Content-Type': 'application/json' },
     });
+
+const OCR_ENDPOINT = `${API_BASE.replace(/\/+$/, '')}/ocr/birth-certificate.php`;
+const OCR_TIMEOUT_MS = 135_000;
+
+function isLocalDevelopment() {
+  return import.meta.env.DEV
+    && typeof window !== 'undefined'
+    && ['localhost', '127.0.0.1'].includes(window.location.hostname);
+}
+
+function wait(milliseconds) {
+  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+}
+
+function extractionError(error) {
+  const message = error.response?.data?.message
+    || error.message
+    || 'Could not extract information. Retry or enter it manually.';
+  const wrapped = new Error(message);
+  wrapped.status = error.response?.status;
+  wrapped.retryAfter = Number(error.response?.data?.errors?.retryAfter)
+    || Number(error.response?.headers?.['retry-after'])
+    || 1;
+  throw wrapped;
+}
+
+async function requestAzureDocumentAnalysis(
+  file,
+  {
+    submissionId,
+    documentPurpose,
+    documentType = '',
+    validationStageId = '',
+    validationReservationId = 0,
+    validationReservationDocumentId = 0,
+    brideName = null,
+    groomName = null,
+    debugRequested = false,
+    onProgress = () => {},
+  },
+) {
+  if (!submissionId) throw new Error('The extraction request could not be verified. Select the file again.');
+  const formData = new FormData();
+  formData.append('document', file);
+  formData.append('azure_ocr_consent', '1');
+  formData.append('submission_id', submissionId);
+  formData.append('document_purpose', documentPurpose);
+  if (documentType) formData.append('document_type', documentType);
+  if (validationStageId && documentPurpose === 'marriage_requirement') {
+    formData.append('validation_stage_id', validationStageId);
+    formData.append('bride_name', JSON.stringify(brideName || {}));
+    formData.append('groom_name', JSON.stringify(groomName || {}));
+  } else if (validationStageId) {
+    formData.append('validation_stage_id', validationStageId);
+  }
+  if (validationReservationId && validationReservationDocumentId) {
+    formData.append('validation_reservation_id', String(validationReservationId));
+    formData.append('validation_reservation_document_id', String(validationReservationDocumentId));
+  }
+  formData.append('debug_requested', debugRequested ? '1' : '0');
+  const requestConfig = {
+    withCredentials: true,
+    timeout: OCR_TIMEOUT_MS,
+    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+  };
+  let operationId;
+  let retryAfter = 1;
+  const deadline = Date.now() + OCR_TIMEOUT_MS;
+
+  try {
+    onProgress('Submitting Document to Azure...');
+    const submission = await axios.post(OCR_ENDPOINT, formData, requestConfig);
+    const responseBody = submission.data;
+    if (responseBody?.success === false) {
+      throw new Error(
+        responseBody.message
+          || 'Azure could not start document analysis. Retry or enter the information manually.'
+      );
+    }
+    const operation = responseBody?.success === true ? responseBody.data : responseBody;
+    if (
+      !operation
+      || typeof operation !== 'object'
+      || Array.isArray(operation)
+      || operation.status !== 'running'
+      || typeof operation.operationId !== 'string'
+      || operation.operationId === ''
+    ) {
+      throw new Error(
+        `The OCR service returned an unexpected response (HTTP ${submission.status}). Retry or enter the information manually.`
+      );
+    }
+    operationId = operation.operationId;
+    retryAfter = Number(operation.retryAfter) || 1;
+
+    while (Date.now() < deadline) {
+      onProgress('Analyzing Document...');
+      const delay = Math.max(1000, retryAfter * 1000);
+      if (Date.now() + delay >= deadline) break;
+      await wait(delay);
+      onProgress('Retrieving OCR Results...');
+      let poll;
+      try {
+        poll = await axios.get(OCR_ENDPOINT, {
+          ...requestConfig,
+          params: { operation_id: operationId },
+        });
+      } catch (pollError) {
+        const status = pollError.response?.status;
+        if (status === 401) throw new Error('Your session expired. Sign in again before retrying OCR.');
+        if (status === 403 && /verified|CSRF/i.test(pollError.response?.data?.message || '')) {
+          throw new Error('The OCR request could not be verified. Reload the page and retry.');
+        }
+        if (status && status < 500 && status !== 429) extractionError(pollError);
+        retryAfter = Number(pollError.response?.data?.errors?.retryAfter)
+          || Number(pollError.response?.headers?.['retry-after'])
+          || 2;
+        continue;
+      }
+
+      const responseBody = poll.data;
+      if (responseBody?.success === false) {
+        throw new Error(
+          responseBody.message
+            || 'Azure could not retrieve the analysis status. Retry or enter the information manually.'
+        );
+      }
+      const data = responseBody?.success === true ? responseBody.data : responseBody;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error(
+          `The OCR status check returned an unexpected response (HTTP ${poll.status}). Retry or enter the information manually.`
+        );
+      }
+      if (data.status === 'running') {
+        retryAfter = Number(data.retryAfter) || 1;
+        continue;
+      }
+      const hasResult = documentPurpose === 'mass_intention_receipt'
+        ? Boolean(data.receiptValidation)
+        : documentPurpose === 'private_mass_id'
+          ? Boolean(data.privateMassIdValidation)
+        : Boolean(data.analysis);
+      if (data.status !== 'succeeded' || !hasResult) {
+        throw new Error('Azure returned no analysis result. Retry or enter the information manually.');
+      }
+      return data;
+    }
+    throw new Error('Azure Document Intelligence analysis timed out. Retry once or enter the information manually.');
+  } catch (requestError) {
+    if (requestError.isAxiosError) {
+      const status = requestError.response?.status;
+      if (status === 401) {
+        throw new Error('Your session expired. Sign in again before retrying OCR.');
+      }
+      if (status === 403 && /verified|CSRF/i.test(requestError.response?.data?.message || '')) {
+        throw new Error('The OCR request could not be verified. Reload the page and retry.');
+      }
+      extractionError(requestError);
+    }
+    if (requestError.message && requestError.status === undefined) throw requestError;
+    extractionError(requestError);
+  }
+  throw new Error('Could not extract information. Retry or enter it manually.');
+}
+
+export async function extractBirthCertificate(
+  file,
+  {
+    submissionId,
+    useOriginal = false,
+    variant = 'auto',
+    rotation = null,
+    cropMode = 'auto',
+    prepared = null,
+    autoOrient = true,
+    onPrepared = () => {},
+    onProgress = () => {},
+  } = {},
+) {
+  if (!submissionId) throw new Error('The extraction request could not be verified. Select the file again.');
+  const debugRequested = isLocalDevelopment();
+  let preparation = { file, previews: null, metadata: null };
+  if (!useOriginal && prepared?.file) {
+    // The enhanced image the parishioner previewed is exactly the file submitted.
+    preparation = prepared;
+  } else if (!useOriginal) {
+    onProgress('Preparing document...');
+    preparation = await prepareBirthCertificateForAzure(file, {
+      includeDebug: debugRequested,
+      rotation,
+      variant,
+      cropMode,
+    });
+    onPrepared(preparation);
+  }
+
+  const data = await requestAzureDocumentAnalysis(preparation.file, {
+    submissionId,
+    documentPurpose: 'birth_certificate',
+    debugRequested,
+    onProgress,
+  });
+  onProgress('Validating Extracted Information...');
+  const parsed = parseAzureBirthCertificateAnalysis(data.analysis, { inkAt: preparation.inkAt || null });
+  const pageAngle = Number(data.analysis?.pages?.[0]?.angle);
+  const orientationUncertain = Number.isFinite(pageAngle) && Math.abs(pageAngle) > 20;
+  if (
+    autoOrient
+    && rotation === null
+    && preparation.metadata
+    && Number.isFinite(pageAngle)
+    && Math.abs(pageAngle) > 45
+  ) {
+    // Azure measured the text direction of the submitted image, so correct it once and resubmit.
+    const corrected = (preparation.metadata.rotation + Math.round(-pageAngle / 90) * 90 + 360) % 360;
+    onProgress('Correcting image orientation...');
+    const retried = await extractBirthCertificate(file, {
+      submissionId: createOcrSubmissionId(),
+      variant,
+      rotation: corrected,
+      cropMode,
+      autoOrient: false,
+      onPrepared,
+      onProgress,
+    });
+    return { ...retried, autoRotated: true };
+  }
+  return {
+    fields: parsed.fields,
+    fieldConfidence: parsed.fieldConfidence,
+    structuredFields: parsed.structuredFields,
+    regions: parsed.regions,
+    retentionDeleteFailed: data.deleteRequested === false,
+    preprocessing: preparation.metadata
+      ? { ...preparation.metadata, sha256: undefined, pageAngle: Number.isFinite(pageAngle) ? pageAngle : null, orientationUncertain }
+      : null,
+    debug: data.debugAllowed
+      ? {
+        analysis: data.analysis,
+        fieldConfidence: parsed.fieldConfidence,
+        processingDurationMs: data.processingDurationMs,
+        httpStatus: data.httpStatus,
+        submissionHttpStatus: data.submissionHttpStatus,
+        deleteRequested: data.deleteRequested,
+        previews: preparation.previews,
+        preprocessing: preparation.metadata,
+        usedOriginal: useOriginal,
+      }
+      : null,
+  };
+}
+
+export async function verifyMarriageRequirementFile(
+  file,
+  {
+    documentType,
+    brideName,
+    groomName,
+    validationStageId,
+    validationReservationId,
+    validationReservationDocumentId,
+    onProgress = () => {},
+  },
+) {
+  const data = await requestAzureDocumentAnalysis(file, {
+    submissionId: createOcrSubmissionId(),
+    documentPurpose: 'marriage_requirement',
+    documentType,
+    validationStageId,
+    validationReservationId,
+    validationReservationDocumentId,
+    brideName,
+    groomName,
+    onProgress,
+  });
+  const validation = data.marriageValidation;
+  return {
+    ...(validation && ['verified', 'review-required', 'ineligible'].includes(validation.status)
+      ? validation
+      : {
+        status: 'review-required',
+        message: 'The server did not return a marriage validation result. Review this document manually.',
+      }),
+    retentionDeleteFailed: data.deleteRequested === false,
+  };
+}
+
+export async function analyzeMassIntentionReceipt(
+  file,
+  { validationStageId, onProgress = () => {} },
+) {
+  const data = await requestAzureDocumentAnalysis(file, {
+    submissionId: createOcrSubmissionId(),
+    documentPurpose: 'mass_intention_receipt',
+    documentType: 'payment_receipt',
+    validationStageId,
+    onProgress,
+  });
+  const validation = data.receiptValidation;
+  if (!validation || !['Passed', 'Failed', 'Requires Review'].includes(validation.status)) {
+    throw new Error('The server did not return a valid payment receipt validation result. Replace the receipt or request parish review.');
+  }
+  return {
+    ...validation,
+    retentionDeleteFailed: data.deleteRequested === false,
+  };
+}
+
+export async function verifyPrivateMassId(
+  file,
+  { validationStageId, onProgress = () => {} },
+) {
+  const data = await requestAzureDocumentAnalysis(file, {
+    submissionId: createOcrSubmissionId(),
+    documentPurpose: 'private_mass_id',
+    documentType: 'valid_id',
+    validationStageId,
+    onProgress,
+  });
+  const validation = data.privateMassIdValidation;
+  if (!validation || !['PASS', 'FAILED', 'REUPLOAD REQUIRED'].includes(validation.status)) {
+    throw new Error('The server did not return a valid ID verification result. Please retry ID verification.');
+  }
+  return validation;
+}
 export const updateReservation = (data) => api.patch('/reservations/index.php', data);
 export const checkAvailability = (date, service_type) =>
   api.get('/reservations/availability.php', { params: { date, service_type } });
@@ -158,6 +488,49 @@ export const checkAppointmentAvailability = (date) =>
   api.get('/appointments/availability.php', { params: { date } });
 export const checkAppointmentMonthlyAvailability = (month) =>
   api.get('/appointments/availability.php', { params: { month } });
+
+export const getParishSchedules = () => api.get('/parish-management/schedules.php');
+export const previewParishSchedule = (data) => data.id
+  ? api.put('/parish-management/schedules.php', { ...data, action: 'preview_conflicts' })
+  : api.post('/parish-management/schedules.php', { ...data, action: 'preview_conflicts' });
+export const saveParishSchedule = (data) => data.id
+  ? api.put('/parish-management/schedules.php', data)
+  : api.post('/parish-management/schedules.php', data);
+export const deleteParishSchedule = (id, acknowledgedConflicts = []) =>
+  api.delete('/parish-management/schedules.php', {
+    params: { id },
+    data: { acknowledged_conflicts: acknowledgedConflicts },
+  });
+
+export const getParishClosures = (params = {}) => api.get('/parish-management/closures.php', { params });
+export const previewParishClosure = (data) => data.id
+  ? api.put('/parish-management/closures.php', { ...data, action: 'preview_conflicts' })
+  : api.post('/parish-management/closures.php', { ...data, action: 'preview_conflicts' });
+export const saveParishClosure = (data) => data.id
+  ? api.put('/parish-management/closures.php', data)
+  : api.post('/parish-management/closures.php', data);
+export const deleteParishClosure = (id) =>
+  api.delete('/parish-management/closures.php', { params: { id } });
+
+export const getOrganizationalMembers = () => api.get('/parish-management/members.php');
+export const saveOrganizationalMember = (data) => data instanceof FormData
+  ? api.post('/parish-management/members.php', data, { headers: { 'Content-Type': false } })
+  : data.id
+    ? api.put('/parish-management/members.php', data)
+    : api.post('/parish-management/members.php', data);
+export const deleteOrganizationalMember = (id) =>
+  api.delete('/parish-management/members.php', { params: { id } });
+export const getPriestContact = () => api.get('/parish-management/priest-contact.php');
+export const savePriestContact = (data) => data instanceof FormData
+  ? api.post('/parish-management/priest-contact.php', data, { headers: { 'Content-Type': false } })
+  : api.put('/parish-management/priest-contact.php', data);
+export const getPublicParishInfo = () => api.get('/parish-management/public.php');
+export const getOrganizationalMemberAvatarUrl = (member) => {
+  if (!member?.image_path) return '/person.png';
+  return member.image_path.startsWith('uploads/parish-management/')
+    ? `${API_BASE}/parish-management/avatar.php?member_id=${member.id}&v=${encodeURIComponent(member.updated_at || '')}`
+    : member.image_path;
+};
 
 export const getRecords = (params) => api.get('/records/index.php', { params });
 export const createRecord = (data) => api.post('/records/index.php', data);

@@ -136,15 +136,22 @@ request('POST', "$base/auth/login.php", ['email' => $email, 'password' => $passw
 $create = request('POST', "$base/appointments/index.php", [
     'appointment_date' => $pickDate,
     'appointment_time' => $pickTime,
-    'purpose' => 'Notification audit appointment',
+    'purpose' => 'Request Certificate of Marriage',
 ]);
 $appointmentId = (int) ($create['body']['data']['id'] ?? 0);
-assertTrue($create['status'] === 201 && $appointmentId > 0, 'Appointment created', $results);
+assertTrue(
+    $create['status'] === 201
+        && $appointmentId > 0
+        && ($create['body']['data']['status'] ?? '') === 'Approved',
+    'Appointment created and automatically approved',
+    $results
+);
 
 $userNotifs = request('GET', "$base/notifications/index.php")['body']['data']['notifications'] ?? [];
 assertTrue(
-    countNotifs($userNotifs, 'Submitted', $appointmentId) >= 1,
-    'Appointment Created — parishioner notification sent',
+    countNotifs($userNotifs, 'Approved', $appointmentId) === 1
+        && countNotifs($userNotifs, 'Submitted', $appointmentId) === 0,
+    'One approval confirmation and no submitted notification',
     $results
 );
 
@@ -155,62 +162,25 @@ $adminNewReq = false;
 foreach ($adminNotifs as $n) {
     if (($n['reference_type'] ?? '') === 'appointment'
         && (int) ($n['reference_id'] ?? 0) === $appointmentId
-        && stripos((string) ($n['title'] ?? ''), 'New appointment') !== false) {
+        && ($n['title'] ?? '') === 'New Appointment Booked') {
         $adminNewReq = true;
         break;
     }
 }
-assertTrue($adminNewReq, 'Appointment Created — admin notification sent', $results);
+assertTrue($adminNewReq, 'One admin appointment-booked notification', $results);
 
 $smsLogs = request('GET', "$base/sms/index.php")['body']['data']['logs'] ?? [];
 assertTrue(
-    countSmsForUser($smsLogs, $userId, 'received and is pending approval') >= 1,
-    'Appointment Created — SMS logged',
+    countSmsForUser($smsLogs, $userId, 'has been approved') === 1,
+    'One approval SMS logged',
     $results
 );
 
 $statsAfterCreate = request('GET', "$base/dashboard/stats.php");
 $pendingAfterCreate = (int) ($statsAfterCreate['body']['data']['stats']['pending_appointments'] ?? 0);
-assertTrue($pendingAfterCreate === $pendingBefore + 1, 'Dashboard pending count increased after create', $results);
-
-$reportsBefore = request('GET', "$base/reports/summary.php");
-$pendingReportBefore = (int) ($reportsBefore['body']['data']['pending_appointments'] ?? 0);
-
-request('PATCH', "$base/appointments/index.php", ['id' => $appointmentId, 'status' => 'Approved']);
-resetSession();
-request('POST', "$base/auth/login.php", ['email' => $email, 'password' => $password]);
-$userNotifs = request('GET', "$base/notifications/index.php")['body']['data']['notifications'] ?? [];
 assertTrue(
-    countNotifs($userNotifs, 'Approved', $appointmentId) >= 1,
-    'Appointment Approved — parishioner notification sent',
-    $results
-);
-
-resetSession();
-request('POST', "$base/auth/login.php", ['email' => 'admin@holyfamilyparish.com', 'password' => 'admin123']);
-$smsLogs = request('GET', "$base/sms/index.php")['body']['data']['logs'] ?? [];
-assertTrue(
-    countSmsForUser($smsLogs, $userId, 'has been approved') >= 1,
-    'Appointment Approved — SMS logged',
-    $results
-);
-
-request('PATCH', "$base/appointments/index.php", ['id' => $appointmentId, 'status' => 'Rejected', 'remarks' => 'Audit reject']);
-resetSession();
-request('POST', "$base/auth/login.php", ['email' => $email, 'password' => $password]);
-$userNotifs = request('GET', "$base/notifications/index.php")['body']['data']['notifications'] ?? [];
-assertTrue(
-    countNotifs($userNotifs, 'Rejected', $appointmentId) >= 1,
-    'Appointment Rejected — parishioner notification sent',
-    $results
-);
-
-resetSession();
-request('POST', "$base/auth/login.php", ['email' => 'admin@holyfamilyparish.com', 'password' => 'admin123']);
-$smsLogs = request('GET', "$base/sms/index.php")['body']['data']['logs'] ?? [];
-assertTrue(
-    countSmsForUser($smsLogs, $userId, 'has been rejected') >= 1,
-    'Appointment Rejected — SMS logged',
+    $pendingAfterCreate === $pendingBefore,
+    'New automatically approved appointment does not increase pending count',
     $results
 );
 
@@ -224,14 +194,14 @@ assertTrue($cancelSlot !== null, 'Find slot for cancel flow', $results);
 $cancelCreate = request('POST', "$base/appointments/index.php", [
     'appointment_date' => $pickDate,
     'appointment_time' => $cancelSlot,
-    'purpose' => 'Cancel audit appointment',
+    'purpose' => 'Request Certificate of Marriage',
 ]);
 $cancelId = (int) ($cancelCreate['body']['data']['id'] ?? 0);
-assertTrue($cancelId > 0, 'Second appointment for cancel audit', $results);
-
-resetSession();
-request('POST', "$base/auth/login.php", ['email' => 'admin@holyfamilyparish.com', 'password' => 'admin123']);
-request('PATCH', "$base/appointments/index.php", ['id' => $cancelId, 'status' => 'Approved']);
+assertTrue(
+    $cancelId > 0 && ($cancelCreate['body']['data']['status'] ?? '') === 'Approved',
+    'Second appointment is automatically approved',
+    $results
+);
 request('PATCH', "$base/appointments/index.php", ['id' => $cancelId, 'status' => 'Cancelled']);
 
 resetSession();
@@ -253,7 +223,6 @@ assertTrue(
 );
 
 $reportsAfter = request('GET', "$base/reports/summary.php");
-$pendingReportAfter = (int) ($reportsAfter['body']['data']['pending_appointments'] ?? 0);
 assertTrue(
     isset($reportsAfter['body']['data']['monthly_appointments']),
     'Reports summary includes monthly_appointments',

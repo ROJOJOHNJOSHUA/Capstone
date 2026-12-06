@@ -122,17 +122,18 @@ if ($pickDate) {
     $create = request('POST', "$base/appointments/index.php", [
         'appointment_date' => $pickDate,
         'appointment_time' => $pickTime,
-        'purpose' => 'Regression test appointment',
+        'purpose' => 'Request Certificate of Marriage',
     ]);
     assertTrue($create['status'] === 201, 'Create appointment', $results);
     $appointmentId = (int) ($create['body']['data']['id'] ?? 0);
     assertTrue($appointmentId > 0, 'Appointment ID returned', $results);
+    assertTrue(($create['body']['data']['status'] ?? '') === 'Approved', 'New appointment is automatically approved', $results);
 
     // Double booking blocked
     $dup = request('POST', "$base/appointments/index.php", [
         'appointment_date' => $pickDate,
         'appointment_time' => $pickTime,
-        'purpose' => 'Duplicate attempt',
+        'purpose' => 'Request Certificate of Marriage',
     ]);
     assertTrue($dup['status'] === 409, 'Double booking rejected', $results);
 
@@ -149,7 +150,7 @@ if ($pickDate) {
         $second = request('POST', "$base/appointments/index.php", [
             'appointment_date' => $pickDate,
             'appointment_time' => $secondSlot,
-            'purpose' => 'Second appointment same day',
+            'purpose' => 'Request Certificate of Marriage',
         ]);
         assertTrue($second['status'] === 201, 'Same user multiple appointments allowed', $results);
     }
@@ -159,7 +160,7 @@ if ($pickDate) {
         $invalidWindow = request('POST', "$base/appointments/index.php", [
             'appointment_date' => $pickDate,
             'appointment_time' => $invalidTime,
-            'purpose' => 'Invalid schedule window',
+            'purpose' => 'Request Certificate of Marriage',
         ]);
         assertTrue($invalidWindow['status'] === 422, "Invalid schedule time {$invalidTime} rejected", $results);
     }
@@ -168,20 +169,22 @@ if ($pickDate) {
     $invalid = request('POST', "$base/appointments/index.php", [
         'appointment_date' => $pickDate,
         'appointment_time' => '03:00:00',
-        'purpose' => 'Invalid time',
+        'purpose' => 'Request Certificate of Marriage',
     ]);
     assertTrue($invalid['status'] === 422, 'Invalid time rejected', $results);
 
-    // User notification on submit
+    // Automatic approval notification replaces the old pending notification.
     $notifs = request('GET', "$base/notifications/index.php");
-    $hasSubmitNotif = false;
+    $hasSubmittedNotif = false;
+    $hasApprovedNotif = false;
     foreach ($notifs['body']['data']['notifications'] ?? [] as $n) {
-        if (($n['reference_type'] ?? '') === 'appointment' && stripos((string) ($n['title'] ?? ''), 'Submitted') !== false) {
-            $hasSubmitNotif = true;
-            break;
+        if (($n['reference_type'] ?? '') === 'appointment'
+            && (int) ($n['reference_id'] ?? 0) === $appointmentId) {
+            $hasSubmittedNotif = $hasSubmittedNotif || stripos((string) ($n['title'] ?? ''), 'Submitted') !== false;
+            $hasApprovedNotif = $hasApprovedNotif || stripos((string) ($n['title'] ?? ''), 'Approved') !== false;
         }
     }
-    assertTrue($hasSubmitNotif, 'User notification on appointment submit', $results);
+    assertTrue(!$hasSubmittedNotif && $hasApprovedNotif, 'Automatic approval notification replaces submitted notification', $results);
 }
 
 // Admin workflow
@@ -189,14 +192,15 @@ resetSession();
 request('POST', "$base/auth/login.php", ['email' => 'admin@holyfamilyparish.com', 'password' => 'admin123']);
 
 if ($appointmentId > 0) {
-    $adminList = request('GET', "$base/appointments/index.php?status=Pending");
-    assertTrue($adminList['status'] === 200, 'Admin pending list', $results);
-
-    $approve = request('PATCH', "$base/appointments/index.php", [
-        'id' => $appointmentId,
-        'status' => 'Approved',
-    ]);
-    assertTrue($approve['status'] === 200, 'Admin approve appointment', $results);
+    $adminList = request('GET', "$base/appointments/index.php?status=Approved");
+    $appointmentVisible = false;
+    foreach ($adminList['body']['data']['appointments'] ?? [] as $appointment) {
+        if ((int) ($appointment['id'] ?? 0) === $appointmentId) {
+            $appointmentVisible = true;
+            break;
+        }
+    }
+    assertTrue($adminList['status'] === 200 && $appointmentVisible, 'Automatically approved appointment appears in admin list', $results);
 
     resetSession();
     request('POST', "$base/auth/login.php", ['email' => $testEmail, 'password' => $testPassword]);
@@ -218,7 +222,7 @@ if ($appointmentId > 0) {
         'status' => 'Rejected',
         'remarks' => 'Test rejection',
     ]);
-    assertTrue($reject['status'] === 200, 'Admin reject appointment', $results);
+    assertTrue($reject['status'] === 422, 'Admin cannot reject an automatically approved appointment', $results);
 
     // Cancelled on a fresh appointment
     resetSession();
@@ -229,13 +233,12 @@ if ($appointmentId > 0) {
         $cancelAppt = request('POST', "$base/appointments/index.php", [
             'appointment_date' => $pickDate,
             'appointment_time' => $cancelSlot,
-            'purpose' => 'To be cancelled',
+            'purpose' => 'Request Certificate of Marriage',
         ]);
         $cancelId = (int) ($cancelAppt['body']['data']['id'] ?? 0);
         if ($cancelId > 0) {
             resetSession();
             request('POST', "$base/auth/login.php", ['email' => 'admin@holyfamilyparish.com', 'password' => 'admin123']);
-            request('PATCH', "$base/appointments/index.php", ['id' => $cancelId, 'status' => 'Approved']);
             $cancel = request('PATCH', "$base/appointments/index.php", [
                 'id' => $cancelId,
                 'status' => 'Cancelled',

@@ -3,6 +3,10 @@
     RewriteRule ^config/ - [F,L]
 </IfModule>
 
+<FilesMatch "^\.env">
+    Require all denied
+</FilesMatch>
+
 <IfModule mod_headers.c>
     Header set X-Content-Type-Options "nosniff"
     Header set X-Frame-Options "SAMEORIGIN"

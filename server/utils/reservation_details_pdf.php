@@ -145,6 +145,7 @@ function buildReservationDetailsPdf(array $reservation): string
     $submittedFields = [];
     $profileKeys = ['fullname', 'firstname', 'lastname', 'email', 'phone', 'contactnumber', 'address'];
     if (is_array($serviceDetails)) {
+        unset($serviceDetails['marriage_birth_certificate_ocr_version']);
         foreach ($serviceDetails as $label => $value) {
             $normalizedLabel = strtolower((string) preg_replace('/[^a-z0-9]/i', '', (string) $label));
             if (in_array($normalizedLabel, $profileKeys, true) || $value === null || $value === '') {

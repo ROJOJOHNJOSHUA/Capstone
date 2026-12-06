@@ -37,7 +37,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     
     // Verify reservation ownership or admin access
-    $checkStmt = $db->prepare('SELECT id, user_id, service_type FROM reservations WHERE id = ?');
+    $checkStmt = $db->prepare('SELECT id, user_id, service_type, status FROM reservations WHERE id = ?');
     $checkStmt->execute([$reservationId]);
     $reservation = $checkStmt->fetch(PDO::FETCH_ASSOC);
     
@@ -47,6 +47,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     
     if (!$isAdmin && (int) $reservation['user_id'] !== $userId) {
         errorResponse('You do not have permission to upload documents for this reservation.', 403);
+    }
+    if (
+        $reservation['service_type'] === 'Marriage'
+        && !in_array($reservation['status'], ['Pending', 'Under Review'], true)
+    ) {
+        errorResponse('Marriage documents cannot be replaced after the reservation has been approved or closed.', 409);
     }
     
     // Validate document type exists for this service
@@ -220,7 +226,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
     
     // Get document with reservation info
     $stmt = $db->prepare(
-        'SELECT rd.*, r.user_id as reservation_user_id, r.service_type, u.phone
+        'SELECT rd.*, r.user_id as reservation_user_id, r.service_type, r.status as reservation_status, u.phone
          FROM reservation_documents rd 
          JOIN reservations r ON rd.reservation_id = r.id
          JOIN users u ON r.user_id = u.id
@@ -234,6 +240,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
     }
     if ($document['document_type'] === 'reservation_details_deleted') {
         errorResponse('Document not found.', 404);
+    }
+    if (
+        $document['service_type'] === 'Marriage'
+        && !in_array($document['reservation_status'], ['Pending', 'Under Review'], true)
+    ) {
+        errorResponse('Marriage documents cannot be reviewed after the reservation has been approved or closed.', 409);
+    }
+    if ($document['service_type'] === 'Baptism') {
+        errorResponse('Baptism documents are checked for upload validity only and cannot be manually verified or rejected.', 409);
+    }
+    if ($document['service_type'] === 'Marriage') {
+        errorResponse('Marriage document status is controlled by server-side OCR revalidation.', 409);
     }
 
     $previousDocStatus = (string) ($document['status'] ?? '');
@@ -300,6 +318,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         'documents' => $documents,
         'total' => count($documents),
         'document_summary' => $summary,
+        'requirements' => getReservationDocumentRequirements($db, $reservationId, $reservation['service_type']),
     ]);
 }
 

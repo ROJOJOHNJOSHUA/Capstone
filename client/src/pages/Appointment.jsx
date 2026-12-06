@@ -16,20 +16,33 @@ import {
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 const PURPOSE_OPTIONS = [
-  'Getting a Certificate',
-  'Requesting a Church Record',
-  'Record Inquiry',
+  'Request Certificate of Marriage',
+  'Request Pre-Cana Seminar Certificate',
+  'Request Certificate of Baptism',
+  'Request Certificate of Confirmation',
+  'Request Certificate of Death/Burial',
+  'Request Correction for Church Record',
+  'Request Copy of Church Record',
   'Sacramental Inquiry',
-  'Document Request',
-  'Parish Office Inquiry',
-  'Other',
+  'Other (Please Specify)',
 ];
+const OTHER_PURPOSE = 'Other (Please Specify)';
 const APPOINTMENT_STEPS = ['Personal Information', 'Purpose', 'Date & Time', 'Review & Submit'];
 const APPOINTMENT_REVIEW_STEP = APPOINTMENT_STEPS.length - 1;
+const APPOINTMENT_SLOT_TIMES = [
+  '08:00:00', '08:30:00', '09:00:00', '09:30:00', '10:00:00', '10:30:00',
+  '13:00:00', '13:30:00', '14:00:00', '14:30:00', '15:00:00', '15:30:00',
+  '16:00:00', '16:30:00',
+];
+const SLOT_UNAVAILABLE_MESSAGE = 'The selected appointment time is no longer available. Please select another time slot.';
 
 /** Current calendar date in Asia/Manila (YYYY-MM-DD), matching backend parishToday(). */
 function manilaTodayIso() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' }).format(new Date());
+}
+
+function manilaSlotTimestamp(date, time) {
+  return Date.parse(`${date}T${time.slice(0, 8)}+08:00`);
 }
 
 function toIsoMonth(dateValue) {
@@ -101,6 +114,7 @@ export default function Appointment() {
   const [calendarMonth, setCalendarMonth] = useState(() => manilaTodayIso().slice(0, 7));
   const [dateStatuses, setDateStatuses] = useState({});
   const [msg, setMsg] = useState('');
+  const [successAppointment, setSuccessAppointment] = useState(null);
   const [error, setError] = useState('');
   const [viewing, setViewing] = useState(null);
   const [submitting, setSubmitting] = useState(false);
@@ -110,10 +124,19 @@ export default function Appointment() {
 
   const [searchParams] = useSearchParams();
   const formRef = useRef(null);
+  const serverTimeOffset = useRef(0);
+
+  const updateServerTimeOffset = (data) => {
+    const serverTime = Date.parse(data?.current_datetime || '');
+    if (Number.isFinite(serverTime)) {
+      serverTimeOffset.current = serverTime - Date.now();
+    }
+  };
 
   const refreshMonthlyStatuses = (monthIso) =>
     checkAppointmentMonthlyAvailability(monthIso)
       .then((r) => {
+        updateServerTimeOffset(r.data);
         setDateStatuses(r.data.dates || {});
         return r.data.dates || {};
       })
@@ -140,6 +163,7 @@ export default function Appointment() {
       setCurrentStep(0);
       setError('');
       setMsg('');
+      setSuccessAppointment(null);
       requestAnimationFrame(() => {
         formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
@@ -175,6 +199,7 @@ export default function Appointment() {
 
   useEffect(() => {
     let cancelled = false;
+    let boundaryTimer;
     const selectedDate = form.appointment_date;
 
     if (!selectedDate) {
@@ -184,17 +209,47 @@ export default function Appointment() {
     }
 
     setLoadingSlots(true);
+    const scheduleBoundaryRefresh = (slotList) => {
+      window.clearTimeout(boundaryTimer);
+      const now = Date.now() + serverTimeOffset.current;
+      const nextBoundary = slotList
+        .filter((slot) => slot.status === 'available')
+        .map((slot) => manilaSlotTimestamp(selectedDate, slot.time))
+        .filter((timestamp) => Number.isFinite(timestamp) && timestamp > now)
+        .sort((a, b) => a - b)[0];
+
+      if (nextBoundary === undefined) return;
+
+      boundaryTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        const currentTime = Date.now() + serverTimeOffset.current;
+        if (currentTime < nextBoundary) {
+          scheduleBoundaryRefresh(slotList);
+          return;
+        }
+
+        setSlotItems((previous) => previous.map((slot) => (
+          slot.status === 'available' && manilaSlotTimestamp(selectedDate, slot.time) <= currentTime
+            ? { ...slot, status: 'past' }
+            : slot
+        )));
+        refreshSlots();
+      }, Math.min(nextBoundary - now, 2147483647));
+    };
+
     const refreshSlots = () => checkAppointmentAvailability(selectedDate)
       .then((r) => {
         if (cancelled) return;
+        updateServerTimeOffset(r.data);
         const available = r.data.available || [];
         const slotList = r.data.slots || available.map((time) => ({ time, status: 'available' }));
         setSlotItems(slotList);
+        scheduleBoundaryRefresh(slotList);
 
         setDateStatuses((prev) => {
           const totalSlots = slotList.length;
           const availableCount = available.length;
-          const viewableCount = slotList.filter((slot) => ['available', 'too_soon'].includes(slot.status)).length;
+          const viewableCount = slotList.filter((slot) => slot.status === 'available').length;
           let status = prev[selectedDate]?.status;
           if (totalSlots > 0) {
             const fullyBooked = slotList.every((slot) => slot.status === 'booked');
@@ -222,13 +277,36 @@ export default function Appointment() {
         if (!cancelled) setLoadingSlots(false);
       });
 
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshSlots();
+    };
+
     refreshSlots();
     const interval = window.setInterval(refreshSlots, 60000);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
+      window.clearTimeout(boundaryTimer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
     };
   }, [form.appointment_date]);
+
+  useEffect(() => {
+    const { appointment_date: date, appointment_time: time } = form;
+    if (!date || !time || slotItems.length === 0) return;
+
+    const selectedSlot = slotItems.find((slot) => slot.time === time);
+    if (selectedSlot?.status === 'available') return;
+
+    setForm((prev) => (
+      prev.appointment_date === date && prev.appointment_time === time
+        ? { ...prev, appointment_time: '' }
+        : prev
+    ));
+    setCurrentStep((prev) => (prev > 2 ? 2 : prev));
+    setError(SLOT_UNAVAILABLE_MESSAGE);
+  }, [form.appointment_date, form.appointment_time, slotItems]);
 
   useEffect(() => {
     let cancelled = false;
@@ -240,7 +318,10 @@ export default function Appointment() {
 
     checkAppointmentMonthlyAvailability(calendarMonth)
       .then((r) => {
-        if (!cancelled) setDateStatuses(r.data.dates || {});
+        if (!cancelled) {
+          updateServerTimeOffset(r.data);
+          setDateStatuses(r.data.dates || {});
+        }
       })
       .catch(() => {
         if (!cancelled) setDateStatuses({});
@@ -250,6 +331,54 @@ export default function Appointment() {
       cancelled = true;
     };
   }, [calendarMonth]);
+
+  useEffect(() => {
+    const today = manilaTodayIso();
+    if (
+      calendarMonth !== today.slice(0, 7)
+      || form.appointment_date === today
+      || new Date(`${today}T12:00:00+08:00`).getUTCDay() === 2
+    ) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    let boundaryTimer;
+    const refreshCalendarStatuses = () => checkAppointmentMonthlyAvailability(calendarMonth)
+      .then((r) => {
+        if (!cancelled) setDateStatuses(r.data.dates || {});
+      })
+      .catch(() => {
+        if (!cancelled) setDateStatuses({});
+      });
+
+    const scheduleNextBoundary = () => {
+      if (cancelled) return;
+      const now = Date.now() + serverTimeOffset.current;
+      const nextBoundary = APPOINTMENT_SLOT_TIMES
+        .map((time) => manilaSlotTimestamp(today, time))
+        .find((timestamp) => timestamp > now);
+      if (nextBoundary === undefined) return;
+
+      boundaryTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        if (Date.now() + serverTimeOffset.current >= nextBoundary) refreshCalendarStatuses();
+        scheduleNextBoundary();
+      }, Math.min(nextBoundary - now, 2147483647));
+    };
+
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshCalendarStatuses();
+    };
+
+    scheduleNextBoundary();
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(boundaryTimer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, [calendarMonth, form.appointment_date]);
 
   const todayIso = manilaTodayIso();
   const minDate = todayIso;
@@ -276,11 +405,11 @@ export default function Appointment() {
 
   const updateField = (field, value) => setForm((prev) => ({ ...prev, [field]: value }));
 
-  const purposeValue = form.purpose === 'Other' ? form.custom_purpose.trim() : form.purpose;
+  const purposeValue = form.purpose === OTHER_PURPOSE ? form.custom_purpose.trim() : form.purpose;
 
   const canContinue = () => {
     if (currentStep === 0) return form.fullname.trim() && form.email.trim() && form.phone.trim() && form.address.trim();
-    if (currentStep === 1) return form.purpose && (form.purpose !== 'Other' || form.custom_purpose.trim());
+    if (currentStep === 1) return form.purpose && (form.purpose !== OTHER_PURPOSE || form.custom_purpose.trim());
     if (currentStep === 2) {
       return form.appointment_date && form.appointment_time && slotItems.some((slot) => slot.time === form.appointment_time && slot.status === 'available');
     }
@@ -316,7 +445,7 @@ export default function Appointment() {
         setDateStatuses((prev) => {
           const totalSlots = slotList.length;
           const availableCount = available.length;
-          const viewableCount = slotList.filter((slot) => ['available', 'too_soon'].includes(slot.status)).length;
+          const viewableCount = slotList.filter((slot) => slot.status === 'available').length;
           let status = prev[selectedDate]?.status;
           if (totalSlots > 0) {
             const fullyBooked = slotList.every((slot) => slot.status === 'booked');
@@ -345,26 +474,43 @@ export default function Appointment() {
     if (submitInProgress.current || submitting) return;
 
     setError('');
-    if (!form.appointment_date || !form.appointment_time || !slotItems.some((slot) => slot.time === form.appointment_time && slot.status === 'available')) {
+    if (!form.appointment_date || !form.appointment_time) {
       setError('Please select an available time slot.');
+      return;
+    }
+    if (!slotItems.some((slot) => slot.time === form.appointment_time && slot.status === 'available')) {
+      setForm((prev) => ({ ...prev, appointment_time: '' }));
+      setCurrentStep(2);
+      setError(SLOT_UNAVAILABLE_MESSAGE);
       return;
     }
 
     submitInProgress.current = true;
     setSubmitting(true);
     try {
-      await createAppointment({
+      const response = await createAppointment({
+        appointment_date: form.appointment_date,
+        appointment_time: form.appointment_time,
+        purpose: form.purpose,
+        custom_purpose: form.custom_purpose,
+      });
+      setSuccessAppointment({
+        id: response.data.id,
         appointment_date: form.appointment_date,
         appointment_time: form.appointment_time,
         purpose: purposeValue,
       });
-      setMsg('Appointment request submitted successfully!');
+      setMsg('Appointment Successfully Booked! Your appointment has been automatically approved. Please arrive at your selected date and time.');
       await refreshMonthlyStatuses(calendarMonth);
       setShowForm(false);
       setCurrentStep(0);
       setForm({ appointment_date: '', appointment_time: '', purpose: '', custom_purpose: '', fullname: user?.fullname || '', email: user?.email || '', phone: user?.phone || '', address: user?.address || '' });
       await load(true);
     } catch (err) {
+      if (err.message === SLOT_UNAVAILABLE_MESSAGE || err.status === 409) {
+        setForm((prev) => ({ ...prev, appointment_time: '' }));
+        setCurrentStep(2);
+      }
       setError(err.message);
     } finally {
       setSubmitting(false);
@@ -372,7 +518,7 @@ export default function Appointment() {
     }
   };
 
-  const canCancelAppointment = (status) => status === 'Pending';
+  const canCancelAppointment = (status) => ['Pending', 'Approved'].includes(status);
 
   const handleCancelAppointment = async (appointment) => {
     if (!canCancelAppointment(appointment.status)) return;
@@ -390,6 +536,7 @@ export default function Appointment() {
     setCancelling(true);
     setError('');
     setMsg('');
+    setSuccessAppointment(null);
     try {
       await updateAppointment({ id: appointment.id, status: 'Cancelled' });
       setMsg('Appointment cancelled successfully.');
@@ -419,7 +566,20 @@ export default function Appointment() {
 
   return (
     <DashboardLayout>
-      {msg && <div className="mb-6 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">{msg}</div>}
+      {msg && (
+        <div className="mb-6 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
+          <p>{msg}</p>
+          {successAppointment && (
+            <dl className="mt-3 grid gap-2 sm:grid-cols-2">
+              <div><dt className="text-xs font-semibold uppercase tracking-wide">Appointment ID</dt><dd>APT-{String(successAppointment.id).padStart(5, '0')}</dd></div>
+              <div><dt className="text-xs font-semibold uppercase tracking-wide">Purpose</dt><dd>{successAppointment.purpose}</dd></div>
+              <div><dt className="text-xs font-semibold uppercase tracking-wide">Date</dt><dd>{successAppointment.appointment_date}</dd></div>
+              <div><dt className="text-xs font-semibold uppercase tracking-wide">Time</dt><dd>{formatSlotTime(successAppointment.appointment_time)}</dd></div>
+              <div><dt className="text-xs font-semibold uppercase tracking-wide">Status</dt><dd>Approved</dd></div>
+            </dl>
+          )}
+        </div>
+      )}
 
       {showForm && (
         <form ref={formRef} onSubmit={(event) => event.preventDefault()} className="reservation-request-form mb-6 overflow-hidden rounded-[30px] border border-[#e8dfd0] bg-white shadow-[0_22px_45px_rgba(15,31,45,0.08)]">
@@ -487,11 +647,11 @@ export default function Appointment() {
               <label className="block text-sm font-medium text-slate-700">
                 <span className="mb-2 block">What is the purpose of your appointment?</span>
                 <select className="input-field" value={form.purpose} onChange={(e) => updateField('purpose', e.target.value)} required>
-                  <option value="">Choose a purpose</option>
+                  <option value="">Choose a purpose.</option>
                   {PURPOSE_OPTIONS.map((purpose) => <option key={purpose} value={purpose}>{purpose}</option>)}
                 </select>
               </label>
-              {form.purpose === 'Other' && (
+              {form.purpose === OTHER_PURPOSE && (
                 <label className="block text-sm font-medium text-slate-700">
                   <span className="mb-2 block">Please specify your purpose</span>
                   <textarea className="input-field min-h-[100px]" rows={3} value={form.custom_purpose} onChange={(e) => updateField('custom_purpose', e.target.value)} required />
@@ -550,7 +710,8 @@ export default function Appointment() {
                     if (isFull) bgCls = 'border border-red-300 bg-red-100 text-red-800';
                     if (isSelected) bgCls += ' ring-2 ring-[#0f2337] ring-offset-1';
 
-                    const title = getCalendarDateTitle(iso, status, todayIso);
+                    const closureName = dateStatuses[iso]?.closure_name;
+                    const title = `${getCalendarDateTitle(iso, status, todayIso)}${closureName ? `; closure: ${closureName}` : ''}`;
 
                     return (
                       <button
@@ -615,11 +776,14 @@ export default function Appointment() {
                       const isSelected = form.appointment_time === slot.time;
                       const isAvailable = slot.status === 'available';
                       const isBooked = slot.status === 'booked';
+                      const isClosed = slot.status === 'closed';
+                      const isPastSlot = slot.status === 'past';
                       return (
                         <button
                           key={slot.time}
                           type="button"
                           disabled={!isAvailable}
+                          title={`${formatSlotTime(slot.time)} — ${isAvailable ? 'Available' : isBooked ? 'Fully booked' : isClosed ? `Closed${slot.closure_name ? `: ${slot.closure_name}` : ''}${slot.closure_reason ? ` — ${slot.closure_reason}` : ''}` : isPastSlot ? 'Past' : 'Not available'}`}
                           className={`w-full px-4 py-3 rounded-lg border text-sm font-medium transition text-left ${
                             isAvailable
                               ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
@@ -635,8 +799,8 @@ export default function Appointment() {
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-base">{formatSlotTime(slot.time)}</span>
-                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${isAvailable ? 'bg-emerald-200 text-emerald-900' : isBooked ? 'bg-red-200 text-red-900' : 'bg-slate-200 text-slate-700'}`}>
-                              {isAvailable ? 'Available' : isBooked ? 'Booked' : 'Not available'}
+                            <span className={`max-w-[65%] truncate rounded-full px-2 py-0.5 text-[10px] font-semibold ${isAvailable ? 'bg-emerald-200 text-emerald-900' : isBooked ? 'bg-red-200 text-red-900' : 'bg-slate-200 text-slate-700'}`}>
+                              {isAvailable ? 'Available' : isBooked ? 'Booked' : isClosed ? `Closed${slot.closure_name ? `: ${slot.closure_name}` : ''}` : isPastSlot ? 'Past' : 'Not available'}
                             </span>
                           </div>
                         </button>

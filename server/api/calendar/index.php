@@ -4,6 +4,7 @@ require_once __DIR__ . '/../../config/init.php';
 require_once __DIR__ . '/../../config/database.php';
 require_once __DIR__ . '/../../utils/response.php';
 require_once __DIR__ . '/../../utils/schedule.php';
+require_once __DIR__ . '/../../utils/documents.php';
 require_once __DIR__ . '/../../middleware/auth.php';
 
 requireAdmin();
@@ -22,11 +23,11 @@ try {
                 r.requirements, r.service_details, u.fullname, u.email, u.phone
          FROM reservations r
          INNER JOIN users u ON u.id = r.user_id
-                 WHERE (
-                     r.status = 'Paid'
-                     OR (r.service_type = 'Mass Intention' AND r.status = 'Approved')
-                 )
-                     AND (r.reservation_date > ? OR (r.reservation_date = ? AND r.reservation_time >= ?))
+         WHERE (
+             r.status = 'Paid'
+             OR (r.service_type = 'Mass Intention' AND r.status = 'Approved')
+         )
+           AND (r.reservation_date > ? OR (r.reservation_date = ? AND r.reservation_time >= ?))
          ORDER BY r.reservation_date, r.reservation_time, r.id"
     );
     $reservations->execute([$today, $today, $currentTime]);
@@ -35,12 +36,13 @@ try {
     foreach ($reservations->fetchAll(PDO::FETCH_ASSOC) as $row) {
         $details = json_decode((string) ($row['service_details'] ?? ''), true);
         $details = is_array($details) ? $details : [];
+        $details = stripReservationInternalDetails($details);
         $legacyDetails = parseRequirementLines((string) ($row['requirements'] ?? ''));
         $details = array_merge($legacyDetails, $details);
         $displayName = $row['fullname'];
         if ($row['service_type'] === 'Marriage') {
-            $bride = $details['bride_name'] ?? $details['Bride Name'] ?? '';
-            $groom = $details['groom_name'] ?? $details['Groom Name'] ?? '';
+            $bride = $details['bride_full_name'] ?? $details['bride_name'] ?? $details['Bride Name'] ?? '';
+            $groom = $details['groom_full_name'] ?? $details['groom_name'] ?? $details['Groom Name'] ?? '';
             $displayName = trim($bride . ($bride && $groom ? ' & ' : '') . $groom) ?: $displayName;
         } elseif ($row['service_type'] === 'Funeral') {
             $displayName = $details['deceased_name'] ?? $details['Deceased Name'] ?? $displayName;

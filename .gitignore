@@ -17,5 +17,13 @@ client/node_modules/
 .DS_Store
 Thumbs.db
 server/uploads/
+server/ocr-service/.venv/
+server/ocr-service/**/__pycache__/
+server/ocr-service/.paddleocr/
 
 .git-backup/
+/ocr-service/.venv/
+__pycache__/
+*.pyc
+node_modules/
+.env

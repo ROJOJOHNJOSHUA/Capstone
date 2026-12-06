@@ -1,0 +1,14 @@
+{
+  "name": "parish-local-ocr-service",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
+    "busboy": "1.6.0",
+    "image-size": "2.3.0",
+    "tesseract.js": "7.0.0"
+  }
+}

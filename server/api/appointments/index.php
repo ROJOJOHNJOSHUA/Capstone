@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../middleware/auth.php';
 require_once __DIR__ . '/../../utils/notifications.php';
 require_once __DIR__ . '/../../utils/sms.php';
 require_once __DIR__ . '/../../utils/system_logs.php';
+require_once __DIR__ . '/../../utils/parish_management.php';
 
 $auth = requireAuth();
 $db = getDB();
@@ -50,6 +51,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         errorResponse('Validation failed.', 422, $errors);
     }
 
+    $profileStmt = $db->prepare('SELECT fullname, email, phone, address FROM users WHERE id = ? LIMIT 1');
+    $profileStmt->execute([(int) $auth['user_id']]);
+    $profile = $profileStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$profile) {
+        errorResponse('Parishioner account not found.', 401);
+    }
+
+    $personalErrors = [];
+    if (trim((string) $profile['fullname']) === '') {
+        $personalErrors['fullname'] = 'Full name is required.';
+    }
+    if (!validateEmail((string) $profile['email'])) {
+        $personalErrors['email'] = 'Please provide a valid email address.';
+    }
+    if (!validatePhilippinePhone((string) $profile['phone'])) {
+        $personalErrors['phone'] = 'Please provide a valid Philippine mobile number.';
+    }
+    if (trim((string) ($profile['address'] ?? '')) === '') {
+        $personalErrors['address'] = 'Address is required.';
+    }
+    if (!empty($personalErrors)) {
+        errorResponse('Please update your profile before booking an appointment.', 422, $personalErrors);
+    }
+
     $date = (string) ($data['appointment_date'] ?? '');
     $time = normalizeTime((string) ($data['appointment_time'] ?? ''));
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
@@ -59,33 +84,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         errorResponse('Invalid appointment_time.', 422, ['appointment_time' => 'Please choose a valid time slot.']);
     }
 
-    $allowedSlots = allowedAppointmentSlots($date);
-    if (empty($allowedSlots) || !in_array($time, $allowedSlots, true)) {
-        errorResponse(
-            'Selected date/time is not available for appointments.',
-            422,
-            ['appointment_time' => 'Selected date/time is not available. Appointments are available Monday and Wednesday–Sunday, 8:00–11:00 AM and 1:00–5:00 PM. The parish is closed Tuesdays.']
-        );
-    }
-
-    if ($date === parishToday()->format('Y-m-d')) {
-        $bookableSlots = filterPastAppointmentSlots($date, $allowedSlots);
-        if (!in_array($time, $bookableSlots, true)) {
+    $purposeSelection = trim((string) ($data['purpose'] ?? ''));
+    $purposeOptions = [
+        'Request Certificate of Marriage',
+        'Request Pre-Cana Seminar Certificate',
+        'Request Certificate of Baptism',
+        'Request Certificate of Confirmation',
+        'Request Certificate of Death/Burial',
+        'Request Correction for Church Record',
+        'Request Copy of Church Record',
+        'Sacramental Inquiry',
+        'Other (Please Specify)',
+    ];
+    if ($purposeSelection === 'Other (Please Specify)') {
+        $purposeToSave = trim((string) ($data['custom_purpose'] ?? ''));
+        if ($purposeToSave === '') {
             errorResponse(
-                'This appointment time has already passed.',
+                'Validation failed.',
                 422,
-                ['appointment_time' => 'This appointment time has already passed.']
+                ['custom_purpose' => 'Please specify your appointment purpose.']
             );
         }
+    } elseif (in_array($purposeSelection, $purposeOptions, true)) {
+        $purposeToSave = $purposeSelection;
+    } else {
+        errorResponse('Please choose a valid appointment purpose.', 422, ['purpose' => 'Please choose a valid appointment purpose.']);
     }
 
-    $leadTimeSlots = filterAppointmentLeadTimeSlots($date, $allowedSlots);
-    if (!in_array($time, $leadTimeSlots, true)) {
-        errorResponse(
-            'Appointments must be booked at least two hours in advance.',
-            422,
-            ['appointment_time' => 'Choose an appointment time at least two hours from now (Philippine Time).']
-        );
+    $expiredSlotMessage = 'The selected appointment time is no longer available. Please select another time slot.';
+    if (!appointmentSlotIsInFuture($date, $time)) {
+        errorResponse($expiredSlotMessage, 422, ['appointment_time' => $expiredSlotMessage]);
+    }
+
+    $availabilityChangedMessage = 'The selected date or time is no longer available due to a parish schedule adjustment. Please select another schedule.';
+    $appointmentSchedule = parishSlotSchedule($db, 'Appointment', $date, $time);
+    if (!$appointmentSchedule
+        || findParishSlotClosure($db, 'Appointment', $date, $time, (int) $appointmentSchedule['duration_minutes'])) {
+        errorResponse($availabilityChangedMessage, 422, ['appointment_time' => $availabilityChangedMessage]);
     }
 
     $check = $db->prepare(
@@ -95,28 +130,61 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         'INSERT INTO appointments (user_id, appointment_date, appointment_time, purpose, status) VALUES (?, ?, ?, ?, ?)'
     );
 
+    $availabilityLockAcquired = false;
     try {
         $db->beginTransaction();
+        $availabilityLockAcquired = acquireParishAvailabilityLock($db);
+        if (!$availabilityLockAcquired) {
+            throw new RuntimeException('Parish availability is being updated. Please try again.');
+        }
+
+        $appointmentSchedule = parishSlotSchedule($db, 'Appointment', $date, $time);
+        if (!$appointmentSchedule
+            || findParishSlotClosure($db, 'Appointment', $date, $time, (int) ($appointmentSchedule['duration_minutes'] ?? 0))) {
+            throw new DomainException($availabilityChangedMessage);
+        }
 
         $check->execute([$date, $time]);
         if ($check->fetch()) {
             $db->rollBack();
+            releaseParishAvailabilityLock($db);
+            $availabilityLockAcquired = false;
             errorResponse('This date and time slot is already booked.', 409);
+        }
+
+        if (!appointmentSlotIsInFuture($date, $time)) {
+            $db->rollBack();
+            releaseParishAvailabilityLock($db);
+            $availabilityLockAcquired = false;
+            errorResponse($expiredSlotMessage, 422, ['appointment_time' => $expiredSlotMessage]);
         }
 
         $stmt->execute([
             (int) $auth['user_id'],
             $date,
             $time,
-            sanitizeString($data['purpose']),
-            'Pending',
+            sanitizeString($purposeToSave),
+            'Approved',
         ]);
 
         $newId = (int) $db->lastInsertId();
         $db->commit();
+        releaseParishAvailabilityLock($db);
+        $availabilityLockAcquired = false;
+    } catch (DomainException $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        if ($availabilityLockAcquired) {
+            releaseParishAvailabilityLock($db);
+        }
+        errorResponse($e->getMessage(), 422, ['appointment_time' => $e->getMessage()]);
     } catch (PDOException $e) {
         if ($db->inTransaction()) {
             $db->rollBack();
+        }
+        if ($availabilityLockAcquired) {
+            releaseParishAvailabilityLock($db);
         }
         $sqlState = (string) $e->getCode();
         $driverCode = (int) ($e->errorInfo[1] ?? 0);
@@ -124,40 +192,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             errorResponse('This date and time slot is already booked.', 409);
         }
         throw $e;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        if ($availabilityLockAcquired) {
+            releaseParishAvailabilityLock($db);
+        }
+        throw $e;
     }
+    $appointmentDateLabel = (new DateTimeImmutable($date, parishTimezone()))->format('F j, Y');
+    $appointmentTimeValue = DateTimeImmutable::createFromFormat('!H:i:s', $time, parishTimezone());
+    $appointmentTimeLabel = $appointmentTimeValue
+        ? $appointmentTimeValue->format('g:i A')
+        : $time;
+    $appointmentLabel = 'APT-' . str_pad((string) $newId, 5, '0', STR_PAD_LEFT);
+
     notifyAdmins(
         $db,
         'appointment',
-        'New appointment request',
-        "{$auth['fullname']} requested a parish office appointment on {$date}.",
+        'New Appointment Booked',
+        "{$profile['fullname']} has successfully booked an appointment for {$purposeToSave} on {$appointmentDateLabel} at {$appointmentTimeLabel}. The appointment has been automatically approved.",
         '/admin/appointments',
         'appointment',
         $newId
     );
 
+    if ($purposeSelection === 'Request Pre-Cana Seminar Certificate') {
+        $priestContactStmt = $db->prepare('SELECT contact_number FROM priest_contacts WHERE id = 1 LIMIT 1');
+        $priestContactStmt->execute();
+        $priestPhone = trim((string) $priestContactStmt->fetchColumn());
+        if ($priestPhone !== '') {
+            $priestSmsMessage = "Good day, Father! You have a Pre-Cana Seminar on {$appointmentDateLabel} at {$appointmentTimeLabel} at Holy Family Parish.";
+            sendSMS($db, (int) $auth['user_id'], $priestPhone, $priestSmsMessage);
+        } else {
+            error_log('Pre-Cana appointment SMS not sent: Priest Contact number is not configured.');
+        }
+    }
+
     $wantsUpdates = userWantsAppointmentUpdates($db, (int) $auth['user_id']);
 
     if ($wantsUpdates) {
-        notifyAppointmentSubmitted(
-            $db,
-            $newId,
-            (int) $auth['user_id'],
-            $date
-        );
+        notifyAppointmentStatusChange($db, $newId, 'Approved');
 
-        // Send SMS notification to user
-        $phoneStmt = $db->prepare('SELECT phone FROM users WHERE id = ? LIMIT 1');
-        $phoneStmt->execute([(int) $auth['user_id']]);
-        $userPhone = (string) ($phoneStmt->fetchColumn() ?: '');
+        $userPhone = (string) $profile['phone'];
         if ($userPhone) {
-            $smsMessage = "Holy Family Parish: Your appointment request for {$date} at {$time} has been received and is under review.";
+            $smsMessage = "Holy Family Parish: Your appointment for {$purposeToSave} has been approved for {$appointmentDateLabel} at {$appointmentTimeLabel}. Appointment ID: {$appointmentLabel}. Please arrive on time. Thank you.";
             sendSMS($db, (int) $auth['user_id'], $userPhone, $smsMessage);
         }
     }
 
-    logSystemAction($db, (int) $auth['user_id'], 'Appointment Created', 'Appointment', "Requested an appointment for {$date} at {$time}.", 'Appointment', $newId);
+    logSystemAction($db, (int) $auth['user_id'], 'Appointment Created', 'Appointment', "Booked and automatically approved an appointment for {$date} at {$time}.", 'Appointment', $newId);
 
-    successResponse(['id' => $newId], 'Appointment requested.', 201);
+    successResponse(
+        ['id' => $newId, 'appointment_id' => $appointmentLabel, 'status' => 'Approved'],
+        'Appointment booked and approved.',
+        201
+    );
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
@@ -180,7 +271,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
         errorResponse('Appointment not found.', 404);
     }
 
-    // Parishioners may only cancel their own Pending appointments.
+    // Parishioners may cancel their own Pending or Approved appointments.
     // Admins retain full status-update workflow.
     if (!$isAdmin) {
         if ((int) $existing['user_id'] !== (int) $auth['user_id']) {
@@ -189,8 +280,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
         if ($status !== 'Cancelled') {
             errorResponse('Parishioners can only cancel appointments.', 403);
         }
-        if ((string) $existing['status'] !== 'Pending') {
-            errorResponse('Only pending appointments can be cancelled by parishioners.', 422);
+        if (!in_array((string) $existing['status'], ['Pending', 'Approved'], true)) {
+            errorResponse('Only pending or approved appointments can be cancelled by parishioners.', 422);
         }
     }
 
@@ -226,7 +317,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
     }
 
     $cancelGuard = !$isAdmin && $status === 'Cancelled'
-        ? " AND status = 'Pending'"
+        ? " AND status IN ('Pending', 'Approved')"
         : '';
     $upd = $db->prepare(
         "UPDATE appointments

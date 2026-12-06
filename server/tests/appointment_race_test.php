@@ -127,7 +127,7 @@ echo "Using slot {$slot['date']} {$slot['time']}\n";
 $payload = json_encode([
     'appointment_date' => $slot['date'],
     'appointment_time' => $slot['time'],
-    'purpose' => 'Race test booking',
+    'purpose' => 'Request Certificate of Marriage',
 ]);
 
 $url = "$base/appointments/index.php";
@@ -180,7 +180,7 @@ requestWithCookie('POST', "$base/auth/login.php", $adminCookie, [
     'password' => 'admin123',
 ]);
 
-$list = requestWithCookie('GET', "$base/appointments/index.php?status=Pending", $adminCookie);
+$list = requestWithCookie('GET', "$base/appointments/index.php?status=Approved", $adminCookie);
 $bookedId = null;
 foreach ($list['body']['data']['appointments'] ?? [] as $row) {
     if (($row['appointment_date'] ?? '') === $slot['date']
@@ -209,7 +209,7 @@ if ($bookedId) {
         $rebook = requestWithCookie('POST', "$base/appointments/index.php", $cookieC, [
             'appointment_date' => $slot['date'],
             'appointment_time' => $slot['time'],
-            'purpose' => 'Rebook after cancel',
+            'purpose' => 'Request Certificate of Marriage',
         ]);
         $passCancel = $rebook['status'] === 201;
     }

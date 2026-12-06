@@ -86,25 +86,37 @@ $regB = request('POST', "$base/auth/register.php", $cookieB, [
 ]);
 assertTrue($regB['status'] === 201 || $regB['status'] === 200, 'Register user B', $results);
 
+request('POST', "$base/auth/login.php", $cookieAdmin, [
+    'email' => 'admin@holyfamilyparish.com',
+    'password' => 'admin123',
+]);
+
 $slot1 = findSlot($base, $cookieA);
 assertTrue($slot1 !== null, 'Find available slot 1', $results);
 
-$createPending = request('POST', "$base/appointments/index.php", $cookieA, [
+$createAutoApproved = request('POST', "$base/appointments/index.php", $cookieA, [
     'appointment_date' => $slot1['date'],
     'appointment_time' => $slot1['time'],
-    'purpose' => 'Pending cancel test',
+    'purpose' => 'Other (Please Specify)',
+    'custom_purpose' => 'Pending cancel test',
 ]);
-$pendingId = (int) ($createPending['body']['data']['id'] ?? 0);
-assertTrue($createPending['status'] === 201 && $pendingId > 0, "Create Pending appointment #$pendingId", $results);
+$autoApprovedId = (int) ($createAutoApproved['body']['data']['id'] ?? 0);
+assertTrue(
+    $createAutoApproved['status'] === 201
+        && $autoApprovedId > 0
+        && ($createAutoApproved['body']['data']['status'] ?? '') === 'Approved',
+    "Create automatically approved appointment #$autoApprovedId",
+    $results
+);
 
-// Pending → Cancelled by owner
-$cancelPending = request('PATCH', "$base/appointments/index.php", $cookieA, [
-    'id' => $pendingId,
+// Approved → Cancelled by owner
+$cancelAutoApproved = request('PATCH', "$base/appointments/index.php", $cookieA, [
+    'id' => $autoApprovedId,
     'status' => 'Cancelled',
 ]);
 assertTrue(
-    $cancelPending['status'] === 200 && ($cancelPending['body']['data']['status'] ?? '') === 'Cancelled',
-    'Pending → Cancelled by parishioner',
+    $cancelAutoApproved['status'] === 200 && ($cancelAutoApproved['body']['data']['status'] ?? '') === 'Cancelled',
+    'Approved → Cancelled by parishioner',
     $results
 );
 
@@ -114,7 +126,7 @@ $matchingCancellationNotifications = array_values(array_filter(
     $adminNotifications['body']['data']['notifications'] ?? [],
     static fn(array $notification): bool =>
         ($notification['type'] ?? '') === 'appointment_cancelled'
-        && (int) ($notification['reference_id'] ?? 0) === $pendingId
+        && (int) ($notification['reference_id'] ?? 0) === $autoApprovedId
 ));
 assertTrue(count($matchingCancellationNotifications) === 1, 'One admin cancellation notification', $results);
 if (count($matchingCancellationNotifications) === 1) {
@@ -127,7 +139,7 @@ if (count($matchingCancellationNotifications) === 1) {
 }
 
 $repeatCancel = request('PATCH', "$base/appointments/index.php", $cookieA, [
-    'id' => $pendingId,
+    'id' => $autoApprovedId,
     'status' => 'Cancelled',
 ]);
 assertTrue($repeatCancel['status'] === 422, 'Repeated cancellation is rejected', $results);
@@ -136,50 +148,44 @@ $matchingAfterRepeat = array_values(array_filter(
     $adminNotificationsAfterRepeat['body']['data']['notifications'] ?? [],
     static fn(array $notification): bool =>
         ($notification['type'] ?? '') === 'appointment_cancelled'
-        && (int) ($notification['reference_id'] ?? 0) === $pendingId
+        && (int) ($notification['reference_id'] ?? 0) === $autoApprovedId
 ));
 assertTrue(count($matchingAfterRepeat) === 1, 'Repeated cancellation creates no duplicate notification', $results);
 
 // Slot free again
-$afterPendingCancel = request('GET', "$base/appointments/availability.php?date={$slot1['date']}", $cookieA);
-$slotFree = in_array($slot1['time'], $afterPendingCancel['body']['data']['available'] ?? [], true);
-assertTrue($slotFree, 'Slot available again after Pending cancel', $results);
+$afterApprovedCancel = request('GET', "$base/appointments/availability.php?date={$slot1['date']}", $cookieA);
+$slotFree = in_array($slot1['time'], $afterApprovedCancel['body']['data']['available'] ?? [], true);
+assertTrue($slotFree, 'Slot available again after parishioner cancellation', $results);
 
-// Approved → Cancelled
+// A second automatically approved appointment also remains cancellable by its owner.
 $slot2 = findSlot($base, $cookieA);
 assertTrue($slot2 !== null, 'Find available slot 2', $results);
 $createApproved = request('POST', "$base/appointments/index.php", $cookieA, [
     'appointment_date' => $slot2['date'],
     'appointment_time' => $slot2['time'],
-    'purpose' => 'Approved cancel test',
+    'purpose' => 'Request Certificate of Marriage',
 ]);
 $approvedId = (int) ($createApproved['body']['data']['id'] ?? 0);
-assertTrue($approvedId > 0, "Create appointment for approve #$approvedId", $results);
-
-request('POST', "$base/auth/login.php", $cookieAdmin, [
-    'email' => 'admin@holyfamilyparish.com',
-    'password' => 'admin123',
-]);
-$approve = request('PATCH', "$base/appointments/index.php", $cookieAdmin, [
-    'id' => $approvedId,
-    'status' => 'Approved',
-]);
-assertTrue($approve['status'] === 200, 'Admin approve appointment', $results);
+assertTrue(
+    $approvedId > 0 && ($createApproved['body']['data']['status'] ?? '') === 'Approved',
+    "Create second automatically approved appointment #$approvedId",
+    $results
+);
 
 $cancelApproved = request('PATCH', "$base/appointments/index.php", $cookieA, [
     'id' => $approvedId,
     'status' => 'Cancelled',
 ]);
 assertTrue(
-    $cancelApproved['status'] === 422,
-    'Approved appointment cancellation by parishioner is rejected',
+    $cancelApproved['status'] === 200,
+    'Approved appointment cancellation by parishioner succeeds',
     $results
 );
 
 $afterApprovedCancel = request('GET', "$base/appointments/availability.php?date={$slot2['date']}", $cookieA);
 assertTrue(
-    !in_array($slot2['time'], $afterApprovedCancel['body']['data']['available'] ?? [], true),
-    'Approved appointment slot stays booked',
+    in_array($slot2['time'], $afterApprovedCancel['body']['data']['available'] ?? [], true),
+    'Approved appointment slot is released after cancellation',
     $results
 );
 
@@ -188,10 +194,9 @@ $slot3 = findSlot($base, $cookieA);
 $createDone = request('POST', "$base/appointments/index.php", $cookieA, [
     'appointment_date' => $slot3['date'],
     'appointment_time' => $slot3['time'],
-    'purpose' => 'Completed block test',
+    'purpose' => 'Request Certificate of Marriage',
 ]);
 $doneId = (int) ($createDone['body']['data']['id'] ?? 0);
-request('PATCH', "$base/appointments/index.php", $cookieAdmin, ['id' => $doneId, 'status' => 'Approved']);
 request('PATCH', "$base/appointments/index.php", $cookieAdmin, ['id' => $doneId, 'status' => 'Completed']);
 $cancelDone = request('PATCH', "$base/appointments/index.php", $cookieA, [
     'id' => $doneId,
@@ -199,31 +204,12 @@ $cancelDone = request('PATCH', "$base/appointments/index.php", $cookieA, [
 ]);
 assertTrue($cancelDone['status'] === 422, 'Completed → cancel blocked (422)', $results);
 
-// Rejected → blocked
-$slot4 = findSlot($base, $cookieA);
-$createReject = request('POST', "$base/appointments/index.php", $cookieA, [
-    'appointment_date' => $slot4['date'],
-    'appointment_time' => $slot4['time'],
-    'purpose' => 'Rejected block test',
-]);
-$rejectId = (int) ($createReject['body']['data']['id'] ?? 0);
-request('PATCH', "$base/appointments/index.php", $cookieAdmin, [
-    'id' => $rejectId,
-    'status' => 'Rejected',
-    'remarks' => 'Not available',
-]);
-$cancelReject = request('PATCH', "$base/appointments/index.php", $cookieA, [
-    'id' => $rejectId,
-    'status' => 'Cancelled',
-]);
-assertTrue($cancelReject['status'] === 422, 'Rejected → cancel blocked (422)', $results);
-
 // Another user's appointment → 403
 $slot5 = findSlot($base, $cookieA);
 $createOwn = request('POST', "$base/appointments/index.php", $cookieA, [
     'appointment_date' => $slot5['date'],
     'appointment_time' => $slot5['time'],
-    'purpose' => 'Ownership test',
+    'purpose' => 'Request Certificate of Marriage',
 ]);
 $ownId = (int) ($createOwn['body']['data']['id'] ?? 0);
 $otherCancel = request('PATCH', "$base/appointments/index.php", $cookieB, [
@@ -250,10 +236,10 @@ assertTrue($adminCancel['status'] === 200, 'Admin cancel workflow preserved', $r
 require_once __DIR__ . '/../config/database.php';
 $db = getDB();
 $row = $db->prepare('SELECT status, cancelled_at FROM appointments WHERE id = ?');
-$row->execute([$pendingId]);
-$pendingRow = $row->fetch(PDO::FETCH_ASSOC);
+$row->execute([$autoApprovedId]);
+$cancelledRow = $row->fetch(PDO::FETCH_ASSOC);
 assertTrue(
-    ($pendingRow['status'] ?? '') === 'Cancelled' && !empty($pendingRow['cancelled_at']),
+    ($cancelledRow['status'] ?? '') === 'Cancelled' && !empty($cancelledRow['cancelled_at']),
     'cancelled_at saved on parishioner cancel',
     $results
 );
@@ -261,7 +247,7 @@ assertTrue(
 $notif = $db->prepare(
     "SELECT COUNT(*) FROM notifications WHERE reference_type = 'appointment' AND reference_id = ? AND title LIKE '%Cancelled%'"
 );
-$notif->execute([$pendingId]);
+$notif->execute([$autoApprovedId]);
 assertTrue((int) $notif->fetchColumn() >= 1, 'Cancellation notification created (no missing helper)', $results);
 
 $failed = count(array_filter($results, fn($r) => !$r['pass']));

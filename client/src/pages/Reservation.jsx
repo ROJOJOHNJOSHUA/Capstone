@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import DashboardLayout from '../components/layout/DashboardLayout';
@@ -7,12 +7,14 @@ import LoadingSpinner from '../components/forms/LoadingSpinner';
 import Modal from '../components/forms/Modal';
 import ImagePreviewModal from '../components/forms/ImagePreviewModal';
 import DocumentUpload from '../components/forms/DocumentUpload';
+import MarriageBirthCertificateUpload from '../components/forms/MarriageBirthCertificateUpload';
+import MassIntentionReceiptUpload from '../components/forms/MassIntentionReceiptUpload';
 import FuneralReservationForm from '../components/forms/FuneralReservationForm';
 import PrivateMassReservationForm from '../components/forms/PrivateMassReservationForm';
+import useParishSchedules from '../hooks/useParishSchedules';
 import {
   SERVICE_TYPES,
   SERVICE_LABELS,
-  SERVICE_SCHEDULE,
   SERVICE_REQUIREMENTS,
   PARISH_LOCATION,
 } from '../utils/constants';
@@ -27,6 +29,9 @@ import {
   getReservationDocuments,
   fetchReservationDocument,
 } from '../services/api';
+import { calculateAgeInManila } from '../utils/birthCertificateParser';
+import { createOcrSubmissionId } from '../utils/birthCertificateOcr';
+import { getMarriageDocumentVerificationContextKey } from '../utils/marriageDocumentVerification';
 
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const RESERVATIONS_PER_PAGE = 10;
@@ -50,31 +55,47 @@ const BAPTISM_STEPS = [
 
 const MARRIAGE_STEPS = [
   { id: 'service', label: 'Service Type' },
-  { id: 'personal', label: 'Personal Information' },
-  { id: 'couple', label: 'Bride & Groom' },
+  { id: 'bride', label: 'Bride Information' },
+  { id: 'brideRequirements', label: 'Bride Requirements' },
+  { id: 'groom', label: 'Groom Information' },
+  { id: 'groomRequirements', label: 'Groom Requirements' },
+  { id: 'sharedRequirements', label: 'Shared Requirements' },
   { id: 'schedule', label: 'Date & Time' },
-  { id: 'requirements', label: 'Requirements' },
-  { id: 'review', label: 'Review' },
+  { id: 'review', label: 'Review and Submit' },
 ];
 
 const SERVICE_DETAIL_FIELDS = {
   Marriage: [
+    { key: 'bride_first_name', label: "First Name" },
+    { key: 'bride_middle_name', label: "Middle Name", required: false },
+    { key: 'bride_last_name', label: "Last Name" },
+    { key: 'bride_suffix', label: "Suffix", required: false },
     { key: 'bride_full_name', label: "Full Name" },
     { key: 'bride_age', label: "Age" },
     { key: 'bride_birthdate', label: "Date of Birth" },
     { key: 'bride_birth_place', label: "Place of Birth" },
+    { key: 'bride_sex', label: "Sex", required: false },
     { key: 'bride_address', label: "Address" },
     { key: 'bride_contact_number', label: "Contact" },
     { key: 'bride_father_name', label: "Father's Full Name" },
+    { key: 'bride_father_citizenship', label: "Father's Citizenship", required: false },
     { key: 'bride_mother_name', label: "Mother's Full Name" },
+    { key: 'bride_mother_citizenship', label: "Mother's Citizenship", required: false },
+    { key: 'groom_first_name', label: "First Name" },
+    { key: 'groom_middle_name', label: "Middle Name", required: false },
+    { key: 'groom_last_name', label: "Last Name" },
+    { key: 'groom_suffix', label: "Suffix", required: false },
     { key: 'groom_full_name', label: "Full Name" },
     { key: 'groom_age', label: "Age" },
     { key: 'groom_birthdate', label: "Date of Birth" },
     { key: 'groom_birth_place', label: "Place of Birth" },
+    { key: 'groom_sex', label: "Sex", required: false },
     { key: 'groom_address', label: "Address" },
     { key: 'groom_contact_number', label: "Contact" },
     { key: 'groom_father_name', label: "Father's Full Name" },
+    { key: 'groom_father_citizenship', label: "Father's Citizenship", required: false },
     { key: 'groom_mother_name', label: "Mother's Full Name" },
+    { key: 'groom_mother_citizenship', label: "Mother's Citizenship", required: false },
   ],
   Funeral: [
     { key: 'deceased_name', label: 'Deceased Name' },
@@ -117,14 +138,23 @@ function getDefaultServiceDetails(serviceType) {
   return Object.fromEntries(fields.map((field) => [field.key, '']));
 }
 
-function buildServiceRequirements(serviceDetails, notes) {
+function getServiceDetailLabel(serviceType, key) {
+  const field = Object.values(SERVICE_DETAIL_FIELDS)
+    .flat()
+    .find((item) => item.key === key);
+  if (!field) return key;
+  if (serviceType === 'Marriage' && (key.startsWith('bride_') || key.startsWith('groom_'))) {
+    const role = key.startsWith('bride_') ? 'Bride' : 'Groom';
+    return `${role} ${field.label}`;
+  }
+  return field.label;
+}
+
+function buildServiceRequirements(serviceType, serviceDetails, notes) {
   const lines = [];
   Object.entries(serviceDetails || {}).forEach(([key, value]) => {
-    const field = Object.values(SERVICE_DETAIL_FIELDS)
-      .flat()
-      .find((item) => item.key === key);
     if (value && value.toString().trim()) {
-      lines.push(`${field?.label || key}: ${value}`);
+      lines.push(`${getServiceDetailLabel(serviceType, key)}: ${value}`);
     }
   });
 
@@ -211,6 +241,7 @@ function parseReservationDetails(value) {
 
 export default function Reservation() {
   const { user } = useAuth();
+  const parishSchedules = useParishSchedules();
   const [reservations, setReservations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [cancellingReservationId, setCancellingReservationId] = useState(null);
@@ -233,6 +264,7 @@ export default function Reservation() {
   const isMarriageFlow = form.service_type === 'Marriage';
   const isBaptismFlow = form.service_type === 'Baptism';
   const activeSteps = isMarriageFlow ? MARRIAGE_STEPS : isBaptismFlow ? BAPTISM_STEPS : SERVICE_STEPS;
+  const marriageStep = isMarriageFlow ? MARRIAGE_STEPS[currentStep]?.id : null;
   const [slotItems, setSlotItems] = useState([]);
   const [calendarMonth, setCalendarMonth] = useState(toIsoMonth(new Date()));
   const [dateStatuses, setDateStatuses] = useState({});
@@ -243,8 +275,24 @@ export default function Reservation() {
   // Document-related state
   const [docRequirements, setDocRequirements] = useState([]);
   const [uploadedFiles, setUploadedFiles] = useState({});
+  const [baptismUploadStates, setBaptismUploadStates] = useState({});
+  const [baptismSubmissionComplete, setBaptismSubmissionComplete] = useState(false);
+  const [marriageRequirementVerifications, setMarriageRequirementVerifications] = useState({});
+  const [marriageValidationStageId, setMarriageValidationStageId] = useState(() => createOcrSubmissionId());
+  const [massIntentionValidationStageId, setMassIntentionValidationStageId] = useState(() => createOcrSubmissionId());
+  const [massIntentionReceiptValidation, setMassIntentionReceiptValidation] = useState({ status: 'Awaiting Upload' });
+  const [massIntentionOcrConsent, setMassIntentionOcrConsent] = useState(false);
+  const uploadedFilesRef = useRef(uploadedFiles);
+  uploadedFilesRef.current = uploadedFiles;
+  const [marriageCertificateScanState, setMarriageCertificateScanState] = useState({ slots: [] });
+  const [marriageOcrConsent, setMarriageOcrConsent] = useState('pending');
+  const [marriageDetailsConfirmed, setMarriageDetailsConfirmed] = useState({ bride: false, groom: false });
+  const [marriageEditSnapshot, setMarriageEditSnapshot] = useState({ bride: null, groom: null });
   const [uploadingDocs, setUploadingDocs] = useState(false);
   const [reservationDocuments, setReservationDocuments] = useState({});
+  const [reservationDocumentSummaries, setReservationDocumentSummaries] = useState({});
+  const [reservationDocumentRequirements, setReservationDocumentRequirements] = useState({});
+  const [uploadingRequirement, setUploadingRequirement] = useState('');
   const [loadingDocs, setLoadingDocs] = useState({});
   const [documentLoadErrors, setDocumentLoadErrors] = useState({});
   const [documentPreview, setDocumentPreview] = useState(null);
@@ -256,7 +304,7 @@ export default function Reservation() {
   const reservationRefreshInFlight = useRef(false);
   const cancelReservationInProgress = useRef(false);
 
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const formRef = useRef(null);
 
   useEffect(() => () => {
@@ -304,6 +352,26 @@ export default function Reservation() {
     }
   };
 
+  const previewLocalDocument = (requirement) => {
+    const file = uploadedFiles[requirement.type];
+    if (!file) return;
+    documentPreviewRequest.current += 1;
+    if (documentPreviewUrl.current) {
+      window.URL.revokeObjectURL(documentPreviewUrl.current);
+    }
+    const url = window.URL.createObjectURL(file);
+    documentPreviewUrl.current = url;
+    setDocumentPreview({
+      doc: {
+        document_name: requirement.name,
+        original_filename: file.name,
+      },
+      loading: false,
+      url,
+      contentType: file.type,
+    });
+  };
+
   const refreshMonthlyStatuses = (serviceType, monthIso) =>
     checkMonthlyAvailability(monthIso, serviceType)
       .then((r) => setDateStatuses(r.data.dates || {}))
@@ -326,6 +394,14 @@ export default function Reservation() {
         setReservationDocuments((current) => ({
           ...current,
           [reservationId]: response.data.documents || [],
+        }));
+        setReservationDocumentSummaries((current) => ({
+          ...current,
+          [reservationId]: response.data.document_summary || null,
+        }));
+        setReservationDocumentRequirements((current) => ({
+          ...current,
+          [reservationId]: response.data.requirements || [],
         }));
         fetchedDocIds.current.add(reservationId);
       })
@@ -350,6 +426,8 @@ export default function Reservation() {
       setShowForm(true);
       setError('');
       setMsg('');
+      setMarriageValidationStageId(createOcrSubmissionId());
+      setMassIntentionValidationStageId(createOcrSubmissionId());
       requestAnimationFrame(() => {
         formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
@@ -484,6 +562,24 @@ export default function Reservation() {
       serviceDetails: nextDetails,
       personalDetails: form.personalDetails,
     });
+    setUploadedFiles((current) => {
+      const next = { ...current };
+      delete next.bride_birth_certificate;
+      delete next.groom_birth_certificate;
+      delete next.payment_receipt;
+      return next;
+    });
+    setBaptismUploadStates({});
+    setBaptismSubmissionComplete(false);
+    setMarriageRequirementVerifications({});
+    setMarriageValidationStageId(createOcrSubmissionId());
+    setMarriageCertificateScanState({ slots: [] });
+    setMarriageOcrConsent('pending');
+    setMarriageDetailsConfirmed({ bride: false, groom: false });
+    setMarriageEditSnapshot({ bride: null, groom: null });
+    setMassIntentionValidationStageId(createOcrSubmissionId());
+    setMassIntentionReceiptValidation({ status: 'Awaiting Upload' });
+    setMassIntentionOcrConsent(false);
     setCurrentStep(0);
     setCalendarMonth(toIsoMonth(new Date()));
   };
@@ -525,9 +621,69 @@ export default function Reservation() {
     return errors;
   };
   const canAdvanceMarriagePersonal = () => marriagePersonalFields.every(([key]) => String(form.personalDetails?.[key] || '').trim());
-  const canAdvanceMarriageCouple = () => {
-    const ageErrors = getMarriageAgeValidationErrors();
-    return marriageCoupleFields.every((field) => String(form.serviceDetails[field.key] || '').trim()) && Object.keys(ageErrors).length === 0;
+  const marriageBrideFields = marriageCoupleFields.filter((field) => field.key.startsWith('bride_'));
+  const marriageGroomFields = marriageCoupleFields.filter((field) => field.key.startsWith('groom_'));
+  const canAdvanceMarriageRole = (role) => {
+    const fields = role === 'Bride' ? marriageBrideFields : marriageGroomFields;
+    const prefix = role.toLowerCase();
+    return fields.every((field) => field.required === false || String(form.serviceDetails[field.key] || '').trim())
+      && !getMarriageAgeValidationErrors()[`${prefix}_age`];
+  };
+  const getMarriageCertificateError = (role = null) => {
+    const slots = marriageCertificateScanState.slots || [];
+    const requiredSlots = role ? [slots[role === 'Bride' ? 0 : 1]] : [slots[0], slots[1]];
+    if (requiredSlots.some((slot) => !slot?.file)) {
+      return role ? `Upload the ${role} birth certificate before continuing.` : 'Upload both birth certificates before continuing.';
+    }
+    if (requiredSlots.some((slot) => !slot.hash)) {
+      return 'Wait for duplicate-file checking to finish before continuing.';
+    }
+    if (slots[0]?.hash && slots[1]?.hash && slots[0].hash === slots[1].hash) {
+      return 'Upload two different birth certificates.';
+    }
+    if (requiredSlots.some((slot) => role ? slot.assignment !== role : !['Bride', 'Groom'].includes(slot.assignment))
+      || (!role && (slots[0].assignment !== 'Bride' || slots[1].assignment !== 'Groom'))) {
+      return 'Upload one birth certificate for the Bride and one for the Groom.';
+    }
+    if (requiredSlots.some((slot) => slot.sexMismatch && !slot.sexMismatchAcknowledged)) {
+      return 'A birth certificate does not match its Bride or Groom section. Replace it or confirm it belongs to that person.';
+    }
+    if (requiredSlots.some((slot) => !slot.assignmentConfirmed)) {
+      return 'Confirm that each assigned certificate belongs to the selected person.';
+    }
+    return '';
+  };
+  const getMarriageRoleError = (role) => {
+    const roleKey = role.toLowerCase();
+    const certificateError = getMarriageCertificateError(role);
+    if (certificateError) return certificateError;
+    if (!canAdvanceMarriageRole(role)) return getMarriageAgeValidationErrors()[`${roleKey}_age`] || `Please complete all ${role} information fields before continuing.`;
+    if (marriageEditSnapshot[roleKey]) return 'Save or cancel your edits before continuing.';
+    if (!marriageDetailsConfirmed[roleKey]) return `Confirm that the ${role} information is correct before continuing.`;
+    return '';
+  };
+  const updateMarriageField = (fieldKey, value) => {
+    setForm((current) => {
+      const serviceDetails = { ...current.serviceDetails, [fieldKey]: value };
+      if (fieldKey.endsWith('_birthdate')) {
+        const role = fieldKey.startsWith('bride_') ? 'bride' : 'groom';
+        serviceDetails[`${role}_age`] = calculateAgeInManila(value);
+      }
+      return { ...current, serviceDetails };
+    });
+    const role = fieldKey.startsWith('bride_') ? 'bride' : 'groom';
+    if (String(value || '').trim()) {
+      const slotIndex = role === 'bride' ? 0 : 1;
+      setMarriageCertificateScanState((current) => {
+        const slot = current.slots?.[slotIndex];
+        if (!slot?.reviewFields?.includes(fieldKey)) return current;
+        const slots = [...current.slots];
+        const reviewFields = slot.reviewFields.filter((key) => key !== fieldKey);
+        slots[slotIndex] = { ...slot, reviewFields, needsReview: reviewFields.length > 0 };
+        return { ...current, slots };
+      });
+    }
+    setMarriageDetailsConfirmed((current) => ({ ...current, [role]: false }));
   };
 
   const canAdvanceFromService = () => Boolean(form.service_type);
@@ -545,6 +701,125 @@ export default function Reservation() {
   );
   const missingRequiredDocuments = () => docRequirements
     .filter((document) => document.required && !uploadedFiles[document.type]);
+  const marriageRequirementGroups = useMemo(() => isMarriageFlow
+    ? [
+      {
+        step: 'brideRequirements',
+        title: 'Bride Requirements',
+        total: 4,
+        requirements: docRequirements.filter((document) => document.type.startsWith('bride_')),
+      },
+      {
+        step: 'groomRequirements',
+        title: 'Groom Requirements',
+        total: 4,
+        requirements: docRequirements.filter((document) => document.type.startsWith('groom_')),
+      },
+      {
+        step: 'sharedRequirements',
+        title: 'Shared Marriage Requirements',
+        total: 2,
+        requirements: docRequirements.filter((document) => (
+          !document.type.startsWith('bride_') && !document.type.startsWith('groom_')
+        )),
+      },
+    ]
+    : [], [docRequirements, isMarriageFlow]);
+  const marriageRequirementVerificationContext = useMemo(() => {
+    if (!isMarriageFlow) return null;
+    const details = form.serviceDetails;
+    return {
+      enabled: marriageOcrConsent === 'granted',
+      consentDecision: marriageOcrConsent,
+      validationStageId: marriageValidationStageId,
+      brideName: {
+        firstName: details.bride_first_name,
+        middleName: details.bride_middle_name,
+        lastName: details.bride_last_name,
+        suffix: details.bride_suffix,
+        dateOfBirth: details.bride_birthdate,
+      },
+      groomName: {
+        firstName: details.groom_first_name,
+        middleName: details.groom_middle_name,
+        lastName: details.groom_last_name,
+        suffix: details.groom_suffix,
+        dateOfBirth: details.groom_birthdate,
+      },
+      reusedTypes: {
+        bride_birth_certificate: marriageDetailsConfirmed.bride,
+        groom_birth_certificate: marriageDetailsConfirmed.groom,
+      },
+    };
+  }, [isMarriageFlow, form.serviceDetails, marriageOcrConsent, marriageDetailsConfirmed, marriageValidationStageId]);
+  const updateMarriageRequirementVerifications = (update) => {
+    setMarriageRequirementVerifications((current) => {
+      const requested = typeof update === 'function' ? update(current) : update;
+      return Object.fromEntries(Object.entries(requested).filter(
+        ([documentType, verification]) => verification.file === uploadedFilesRef.current[documentType]
+      ));
+    });
+  };
+  const isMarriageRequirementVerified = (documentType) => {
+    const file = uploadedFiles[documentType];
+    if (
+      ['bride_birth_certificate', 'groom_birth_certificate'].includes(documentType)
+      && !marriageRequirementVerificationContext?.enabled
+    ) {
+      return Boolean(file && marriageDetailsConfirmed[documentType.startsWith('bride_') ? 'bride' : 'groom']);
+    }
+    const verification = marriageRequirementVerifications[documentType];
+    if (!file || verification?.file !== file) return false;
+    const contextKey = getMarriageDocumentVerificationContextKey({
+      documentType,
+      consentDecision: marriageRequirementVerificationContext?.consentDecision,
+      validationStageId: marriageRequirementVerificationContext?.validationStageId,
+      brideName: marriageRequirementVerificationContext?.brideName,
+      groomName: marriageRequirementVerificationContext?.groomName,
+    });
+    return verification.contextKey === contextKey
+      && ['verified', 'manual-reviewed'].includes(verification.status);
+  };
+  const getMarriageRequirementIneligibleDocument = (requirements = docRequirements) => (
+    requirements.find((document) => {
+      if (!document.required) return false;
+      const file = uploadedFiles[document.type];
+      const verification = marriageRequirementVerifications[document.type];
+      if (!file || verification?.file !== file || verification.status !== 'ineligible') return false;
+      const contextKey = getMarriageDocumentVerificationContextKey({
+        documentType: document.type,
+        consentDecision: marriageRequirementVerificationContext?.consentDecision,
+        validationStageId: marriageRequirementVerificationContext?.validationStageId,
+        brideName: marriageRequirementVerificationContext?.brideName,
+        groomName: marriageRequirementVerificationContext?.groomName,
+      });
+      return verification.contextKey === contextKey;
+    }) || null
+  );
+  const getMarriageRequirementIneligibilityError = (document) => (
+    `${document.name} indicates a marriage record for the matching name. This reservation cannot proceed; contact the parish office for further verification.`
+  );
+  const getMarriageRequirementVerificationError = () => {
+    const ineligible = getMarriageRequirementIneligibleDocument();
+    if (ineligible) return getMarriageRequirementIneligibilityError(ineligible);
+    const unverified = docRequirements.filter((document) => (
+      document.required && !isMarriageRequirementVerified(document.type)
+    ));
+    return unverified.length
+      ? 'Complete the OCR check or manually review each uploaded Marriage document before continuing.'
+      : '';
+  };
+  const activeMarriageRequirementGroup = marriageRequirementGroups.find(
+    (group) => group.step === marriageStep
+  );
+  const marriageStepIndex = (stepId) => MARRIAGE_STEPS.findIndex((step) => step.id === stepId);
+  const getMarriageRequirementStep = (documentType) => (
+    marriageStepIndex(documentType.startsWith('bride_') ? 'bride' : 'groom')
+  );
+  const handleManagedBirthCertificateAction = (documentType, action) => {
+    setError(`Use the ${documentType.startsWith('bride_') ? 'Bride' : 'Groom'} Information step to ${action} this birth certificate and review its scanned information.`);
+    setCurrentStep(getMarriageRequirementStep(documentType));
+  };
 
   const handleNextStep = () => {
     setError('');
@@ -552,27 +827,44 @@ export default function Reservation() {
       setError('Please choose a service type to continue.');
       return;
     }
-    if (isMarriageFlow && currentStep === 1 && !canAdvanceMarriagePersonal()) {
+    if (marriageStep === 'bride' && !canAdvanceMarriagePersonal()) {
       setError('Please complete all personal information fields before continuing.');
       return;
     }
-    if (isMarriageFlow && currentStep === 2) {
-      const ageErrors = getMarriageAgeValidationErrors();
-      if (!canAdvanceMarriageCouple()) {
-        setError(Object.values(ageErrors)[0] || 'Please complete all bride and groom information fields before continuing.');
+    if (marriageStep === 'bride' || marriageStep === 'groom') {
+      const stepError = getMarriageRoleError(marriageStep === 'bride' ? 'Bride' : 'Groom');
+      if (stepError) {
+        setError(stepError);
         return;
       }
     }
-    if (isMarriageFlow && currentStep === 3 && !canAdvanceFromSchedule()) {
-      setError('Please choose an available date and time slot.');
-      return;
-    }
-    if (isMarriageFlow && currentStep === 4) {
-      const missingRequired = missingRequiredDocuments();
+    if (activeMarriageRequirementGroup) {
+      if (docRequirements.length !== 10) {
+        setError('Marriage requirements are still loading. Please wait a moment and try again.');
+        return;
+      }
+      const missingRequired = activeMarriageRequirementGroup.requirements
+        .filter((document) => document.required && !uploadedFiles[document.type]);
       if (missingRequired.length > 0) {
         setError(`Please upload all required documents: ${missingRequired.map((d) => d.name).join(', ')}`);
         return;
       }
+      const ineligible = getMarriageRequirementIneligibleDocument(activeMarriageRequirementGroup.requirements);
+      if (ineligible) {
+        setError(getMarriageRequirementIneligibilityError(ineligible));
+        return;
+      }
+      const verificationError = activeMarriageRequirementGroup.requirements.some(
+        (document) => document.required && !isMarriageRequirementVerified(document.type)
+      );
+      if (verificationError) {
+        setError('Complete the OCR check or manually review each document before continuing.');
+        return;
+      }
+    }
+    if (marriageStep === 'schedule' && !canAdvanceFromSchedule()) {
+      setError('Please choose an available date and time slot.');
+      return;
     }
     if (!isMarriageFlow && currentStep === 1 && !canAdvanceFromDetails()) {
       const message = isBaptismFlow
@@ -595,6 +887,20 @@ export default function Reservation() {
         setError(`Please upload all required documents: ${missingRequired.map((d) => d.name).join(', ')}`);
         return;
       }
+      if (
+        form.service_type === 'Mass Intention'
+        && (
+          !uploadedFiles.payment_receipt
+          || massIntentionReceiptValidation.file !== uploadedFiles.payment_receipt
+          || massIntentionReceiptValidation.status !== 'Passed'
+        )
+      ) {
+        setError(
+          massIntentionReceiptValidation.message
+          || 'Wait for the payment receipt OCR validation to pass, or replace the receipt with a clearer image.'
+        );
+        return;
+      }
     }
 
     setCurrentStep((prev) => Math.min(prev + 1, activeSteps.length - 1));
@@ -603,6 +909,32 @@ export default function Reservation() {
   const handleBackStep = () => {
     setError('');
     setCurrentStep((prev) => Math.max(prev - 1, 0));
+  };
+
+  const finishBaptismSubmission = () => {
+    setShowForm(false);
+    setBaptismUploadStates({});
+    setBaptismSubmissionComplete(false);
+    setUploadedFiles({});
+    setCurrentStep(0);
+    setForm({
+      service_type: 'Marriage',
+      reservation_date: '',
+      reservation_time: '',
+      requirements: '',
+      serviceDetails: getDefaultServiceDetails('Marriage'),
+      personalDetails: {
+        fullname: user?.fullname || '',
+        email: user?.email || '',
+        phone: user?.phone || '',
+        address: user?.address || '',
+      },
+    });
+    if (searchParams.has('new')) {
+      const nextSearchParams = new URLSearchParams(searchParams);
+      nextSearchParams.delete('new');
+      setSearchParams(nextSearchParams, { replace: true });
+    }
   };
 
   const handleSubmit = async (e) => {
@@ -614,20 +946,51 @@ export default function Reservation() {
     let reservationDate = form.reservation_date;
     let reservationTime = form.reservation_time;
     const missingStepDocuments = missingRequiredDocuments();
+    const marriageVerificationError = isMarriageFlow
+      ? getMarriageRequirementVerificationError()
+      : '';
     if (isMarriageFlow) {
       const ageErrors = getMarriageAgeValidationErrors();
-      if (!canAdvanceMarriagePersonal() || !canAdvanceMarriageCouple() || !canAdvanceFromSchedule() || missingStepDocuments.length > 0) {
+      const certificateError = getMarriageCertificateError();
+      if (
+        docRequirements.length !== 10 ||
+        !canAdvanceMarriagePersonal() ||
+        certificateError ||
+        !canAdvanceMarriageRole('Bride') ||
+        !canAdvanceMarriageRole('Groom') ||
+        marriageEditSnapshot.bride ||
+        marriageEditSnapshot.groom ||
+        !marriageDetailsConfirmed.bride ||
+        !marriageDetailsConfirmed.groom ||
+        !canAdvanceFromSchedule() ||
+        missingStepDocuments.length > 0 ||
+        marriageVerificationError
+      ) {
         setError(missingStepDocuments.length > 0
           ? `Please upload all required documents: ${missingStepDocuments.map((d) => d.name).join(', ')}`
-          : Object.values(ageErrors)[0] || 'Please complete all required Marriage information before submitting.');
+          : docRequirements.length !== 10 && isMarriageFlow
+            ? 'Marriage requirements are still loading. Please wait a moment and try again.'
+          : marriageVerificationError || certificateError || Object.values(ageErrors)[0] || 'Please complete and confirm all required Marriage information before submitting.');
         return;
       }
     }
-    if (!isMarriageFlow && (!canAdvanceFromDetails(1) || (isBaptismFlow && !canAdvanceFromDetails(2)) || !canAdvanceFromSchedule()) || missingStepDocuments.length > 0) {
-      setError(missingStepDocuments.length > 0
-        ? `Please upload all required documents: ${missingStepDocuments.map((d) => d.name).join(', ')}`
-        : 'Please complete all required fields and select an available date and time slot.');
-      return;
+    if (!isMarriageFlow) {
+      const detailsComplete = canAdvanceFromDetails(1)
+        && (!isBaptismFlow || canAdvanceFromDetails(2));
+      const scheduleSelected = isBaptismFlow
+        ? Boolean(form.reservation_date && form.reservation_time)
+        : canAdvanceFromSchedule();
+
+      if (missingStepDocuments.length > 0 || !detailsComplete || !scheduleSelected) {
+        setError(missingStepDocuments.length > 0
+          ? `Please upload all required documents: ${missingStepDocuments.map((d) => d.name).join(', ')}`
+          : isBaptismFlow && !detailsComplete
+            ? 'Please complete all child, parent, and sponsor information fields.'
+            : isBaptismFlow && !scheduleSelected
+              ? 'Please select a reservation date and time.'
+              : 'Please complete all required fields and select an available date and time slot.');
+        return;
+      }
     }
     if (!isMarriageFlow && !form.reservation_time) {
       setError('Please select an available time slot.');
@@ -645,10 +1008,17 @@ export default function Reservation() {
     submitInProgress.current = true;
     try {
       setUploadingDocs(true);
-      const submittedDetails = isMarriageFlow
+      const formDetails = isMarriageFlow
         ? { ...form.personalDetails, ...form.serviceDetails }
         : form.serviceDetails;
-      const mergedRequirements = buildServiceRequirements(submittedDetails, form.requirements);
+      const submittedDetails = isMarriageFlow
+        ? {
+          ...formDetails,
+          marriage_birth_certificate_ocr_version: 1,
+          marriage_requirements_version: 3,
+        }
+        : formDetails;
+      const mergedRequirements = buildServiceRequirements(form.service_type, formDetails, form.requirements);
       const payload = {
         service_type: form.service_type,
         reservation_date: reservationDate,
@@ -662,13 +1032,25 @@ export default function Reservation() {
       reservationPayload.append('reservation_time', payload.reservation_time);
       reservationPayload.append('requirements', payload.requirements);
       reservationPayload.append('serviceDetails', JSON.stringify(payload.serviceDetails));
+      if (isMarriageFlow) {
+        reservationPayload.append('validation_stage_id', marriageValidationStageId);
+      }
 
       if (form.service_type === 'Mass Intention') {
         reservationPayload.append('intention_name', form.serviceDetails.intention_name);
         reservationPayload.append('prayer_intention', form.serviceDetails.prayer_intention);
+        reservationPayload.append('validation_stage_id', massIntentionValidationStageId);
       }
 
-      const inlineUploadTypes = ['Mass Intention', 'Private Mass'];
+      const inlineUploadTypes = ['Marriage', 'Mass Intention', 'Private Mass', 'Baptism'];
+      if (isBaptismFlow) {
+        setBaptismUploadStates(Object.fromEntries(
+          Object.keys(uploadedFiles).map((documentType) => [
+            documentType,
+            { status: 'uploading', message: 'Uploading...' },
+          ])
+        ));
+      }
       if (inlineUploadTypes.includes(form.service_type)) {
         Object.entries(uploadedFiles).forEach(([docType, file]) => {
           if (file) reservationPayload.append(docType, file, file.name);
@@ -688,7 +1070,25 @@ export default function Reservation() {
       
       try {
         await Promise.all(uploadPromises);
-        setMsg('Reservation submitted successfully with documents!');
+        if (isBaptismFlow) {
+          setBaptismUploadStates(Object.fromEntries(
+            Object.keys(uploadedFiles).map((documentType) => [
+              documentType,
+              { status: 'success', message: 'Uploaded' },
+            ])
+          ));
+        }
+        setMsg(response.data.status === 'Approved' && isBaptismFlow
+          ? 'Baptism reservation submitted and automatically approved.'
+          : response.data.status === 'Approved' && isMarriageFlow
+          ? 'Marriage reservation submitted and automatically approved.'
+          : response.data.status === 'Approved' && form.service_type === 'Mass Intention'
+            ? 'Mass Intention reservation submitted and automatically approved. Parish staff will still confirm actual payment.'
+          : isMarriageFlow && response.data.validation_reason
+            ? `Marriage reservation submitted for exceptional parish review. ${response.data.validation_reason}`
+            : form.service_type === 'Mass Intention' && response.data.status === 'Under Review'
+            ? `Mass Intention reservation submitted for parish review. ${response.data.validation_reason || 'Automatic approval is disabled.'}`
+              : 'Reservation submitted successfully with documents!');
       } catch (uploadErr) {
         setError(
           `Reservation submitted, but some documents failed to upload: ${uploadErr.message || 'Unknown error'}. ` +
@@ -697,21 +1097,34 @@ export default function Reservation() {
       }
       
       await refreshMonthlyStatuses(form.service_type, calendarMonth);
-      setShowForm(false);
-      setForm({
-        service_type: 'Marriage',
-        reservation_date: '',
-        reservation_time: '',
-        requirements: '',
-        serviceDetails: getDefaultServiceDetails('Marriage'),
-        personalDetails: {
-          fullname: user?.fullname || '',
-          email: user?.email || '',
-          phone: user?.phone || '',
-          address: user?.address || '',
-        },
-      });
-      setUploadedFiles({});
+      if (isBaptismFlow) {
+        finishBaptismSubmission();
+      } else {
+        setShowForm(false);
+        setForm({
+          service_type: 'Marriage',
+          reservation_date: '',
+          reservation_time: '',
+          requirements: '',
+          serviceDetails: getDefaultServiceDetails('Marriage'),
+          personalDetails: {
+            fullname: user?.fullname || '',
+            email: user?.email || '',
+            phone: user?.phone || '',
+            address: user?.address || '',
+          },
+        });
+        setUploadedFiles({});
+        setMassIntentionValidationStageId(createOcrSubmissionId());
+        setMassIntentionReceiptValidation({ status: 'Awaiting Upload' });
+        setMassIntentionOcrConsent(false);
+        setMarriageRequirementVerifications({});
+        setMarriageValidationStageId(createOcrSubmissionId());
+        setMarriageCertificateScanState({ slots: [] });
+        setMarriageOcrConsent('pending');
+        setMarriageDetailsConfirmed({ bride: false, groom: false });
+        setMarriageEditSnapshot({ bride: null, groom: null });
+      }
       fetchedDocIds.current.add(reservationId);
       try {
         await loadReservationDocuments(reservationId);
@@ -723,6 +1136,17 @@ export default function Reservation() {
       const validationDetails = err.errors && typeof err.errors === 'object'
         ? Object.values(err.errors).filter(Boolean).join(' ')
         : '';
+      if (isBaptismFlow) {
+        setBaptismUploadStates(Object.fromEntries(
+          Object.keys(uploadedFiles).map((documentType) => [
+            documentType,
+            {
+              status: 'error',
+              message: err.errors?.[documentType] || 'Upload failed. Please try again.',
+            },
+          ])
+        ));
+      }
       setError(validationDetails
         ? `${err.message || 'Validation failed.'} ${validationDetails}`
         : err.message || 'Failed to submit reservation');
@@ -737,6 +1161,14 @@ export default function Reservation() {
     setReservationDocuments((prev) => ({
       ...prev,
       [reservationId]: res.data.documents || [],
+    }));
+    setReservationDocumentSummaries((prev) => ({
+      ...prev,
+      [reservationId]: res.data.document_summary || null,
+    }));
+    setReservationDocumentRequirements((prev) => ({
+      ...prev,
+      [reservationId]: res.data.requirements || [],
     }));
   };
 
@@ -766,9 +1198,10 @@ export default function Reservation() {
         formData.append('reservation_id', reservationId);
         formData.append('document_type', docType);
         formData.append('document', file);
+        setUploadingRequirement(`${reservationId}:${docType}`);
         await uploadReservationDocument(formData);
         await reloadReservationDocuments(reservationId);
-        setMsg('Document replaced successfully. It will be reviewed by the parish office.');
+        setMsg('Document uploaded successfully. It will be reviewed by the parish office.');
       } catch (err) {
         setError('Failed to replace document: ' + (err.message || 'Unknown error'));
         try {
@@ -776,6 +1209,8 @@ export default function Reservation() {
         } catch {
           // Keep the replace error visible if refresh also fails.
         }
+      } finally {
+        setUploadingRequirement('');
       }
     };
     input.click();
@@ -785,13 +1220,17 @@ export default function Reservation() {
     if (!['Pending', 'Under Review'].includes(reservation.status) || cancelReservationInProgress.current) return;
     const serviceLabel = SERVICE_LABELS[reservation.service_type] || reservation.service_type;
     if (!window.confirm(`Cancel your ${serviceLabel} reservation for ${reservation.reservation_date}?`)) return;
+    const cancellationReason = reservation.service_type === 'Marriage'
+      ? window.prompt('Enter the reason for cancelling your Marriage reservation:') || ''
+      : '';
+    if (reservation.service_type === 'Marriage' && !cancellationReason.trim()) return;
 
     cancelReservationInProgress.current = true;
     setCancellingReservationId(reservation.id);
     setError('');
     setMsg('');
     try {
-      await updateReservation({ id: reservation.id, status: 'Cancelled' });
+      await updateReservation({ id: reservation.id, status: 'Cancelled', remarks: cancellationReason.trim() });
       setReservations((current) => current.map((item) =>
         item.id === reservation.id ? { ...item, status: 'Cancelled' } : item
       ));
@@ -823,6 +1262,61 @@ export default function Reservation() {
     (currentReservationPage - 1) * RESERVATIONS_PER_PAGE,
     currentReservationPage * RESERVATIONS_PER_PAGE
   );
+  const renderReviewEditButton = (stepId) => (
+    <button
+      type="button"
+      onClick={() => goToStep(marriageStepIndex(stepId))}
+      className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-[#745d32] hover:bg-[#faf5ea]"
+    >
+      Edit
+    </button>
+  );
+  const renderMarriageInformationReview = (heading, fields, stepId) => (
+    <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">{heading}</p>
+        {renderReviewEditButton(stepId)}
+      </div>
+      <div className="mt-2 space-y-2">
+        {fields.map((field) => (
+          <p key={field.key} className="grid min-w-0 grid-cols-1 border-b border-slate-100 pb-2 last:border-0 last:pb-0 sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:gap-2">
+            <strong className="block min-w-0 text-xs text-slate-600 sm:text-sm">{field.label}</strong>
+            <span className="mt-0.5 block min-w-0 break-words leading-5 sm:mt-0">{form.serviceDetails[field.key] || 'Not provided'}</span>
+          </p>
+        ))}
+      </div>
+    </div>
+  );
+  const renderMarriageRequirementReview = (heading, group, stepId) => (
+    <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">{heading}</p>
+        {renderReviewEditButton(stepId)}
+      </div>
+      <div className="mt-2 space-y-2">
+        {(group?.requirements || []).map((requirement) => {
+          const file = uploadedFiles[requirement.type];
+          return (
+            <div key={requirement.type} className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2 last:border-0 last:pb-0">
+              <span className="min-w-0 flex-1">
+                <strong className="block text-xs text-slate-600 sm:text-sm">{requirement.name}</strong>
+                <span className="mt-0.5 block break-all leading-5">{file?.name || 'Missing'}</span>
+              </span>
+              {file && (
+                <button
+                  type="button"
+                  onClick={() => previewLocalDocument(requirement)}
+                  className="min-h-9 rounded-lg border border-[#e3d9c7] bg-white px-3 text-xs font-semibold text-[#745d32] hover:bg-[#faf5ea]"
+                >
+                  Preview
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 
   return (
     <DashboardLayout>
@@ -839,7 +1333,10 @@ export default function Reservation() {
           <FuneralReservationForm
             user={user}
             onClose={() => setShowForm(false)}
-            onSubmitted={load}
+            onSubmitted={(message) => {
+              load();
+              if (message) setMsg(message);
+            }}
             onServiceChange={handleServiceChange}
           />
         ) : form.service_type === 'Private Mass' ? (
@@ -868,7 +1365,7 @@ export default function Reservation() {
                 <button
                   key={step.id}
                   type="button"
-                  disabled={index > currentStep}
+                  disabled={index > currentStep || uploadingDocs || baptismSubmissionComplete}
                   onClick={() => goToStep(index)}
                   className={`min-w-[120px] rounded-xl border px-3 py-2 text-left transition ${
                     index === currentStep
@@ -905,7 +1402,7 @@ export default function Reservation() {
                   </select>
 
                   <div className="mt-4 rounded-2xl border border-[#f2e4bb] bg-[#fffaf0] p-3 text-sm text-slate-700">
-                    <div className="mb-1.5"><span className="font-semibold text-[#0f2337]">Parish schedule:</span> {SERVICE_SCHEDULE[form.service_type]}</div>
+                    <div className="mb-1.5 whitespace-pre-line"><span className="font-semibold text-[#0f2337]">Parish schedule:</span> {parishSchedules.loading ? ' Loading…' : parishSchedules.error ? ` Schedule information unavailable: ${parishSchedules.error}` : ` ${parishSchedules.getScheduleText(form.service_type)}`}</div>
                     <div><span className="font-semibold text-[#0f2337]">Requirements:</span> {SERVICE_REQUIREMENTS[form.service_type]}</div>
                   </div>
                 </div>
@@ -974,64 +1471,172 @@ export default function Reservation() {
                 </div>
               )}
 
-              {isMarriageFlow && currentStep === 1 && (
-                <div className="rounded-[24px] border border-slate-200 bg-[#f8fafc] p-4 sm:p-5">
-                  <h3 className="mb-4 text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">Personal Information</h3>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    {marriagePersonalFields.map(([key, label, type]) => (
-                      <label key={key} className="block text-sm text-slate-700 sm:col-span-2">
-                        <span className="mb-2 block font-medium">{label}</span>
-                        <input
-                          type={type}
-                          className="input-field"
-                          value={form.personalDetails?.[key] || ''}
-                          onChange={(event) => setForm((prev) => ({ ...prev, personalDetails: { ...prev.personalDetails, [key]: event.target.value } }))}
-                          required
-                        />
-                      </label>
-                    ))}
-                  </div>
+              {isMarriageFlow && (
+                <div hidden={marriageStep !== 'bride' && marriageStep !== 'groom'}>
+                <MarriageBirthCertificateUpload
+                  visibleRole={marriageStep === 'groom' ? 'Groom' : 'Bride'}
+                  initialFiles={uploadedFiles}
+                  serviceDetails={form.serviceDetails}
+                  onFilesChange={setUploadedFiles}
+                  onServiceDetailsChange={(update) => setForm((current) => ({
+                    ...current,
+                    serviceDetails: typeof update === 'function' ? update(current.serviceDetails) : update,
+                  }))}
+                  scanState={marriageCertificateScanState}
+                  onScanStateChange={setMarriageCertificateScanState}
+                  consentDecision={marriageOcrConsent}
+                  onConsentDecisionChange={setMarriageOcrConsent}
+                  onDetailsReplaced={(role) => setMarriageDetailsConfirmed((current) => (
+                    role === 'Bride' || role === 'Groom'
+                      ? { ...current, [role.toLowerCase()]: false }
+                      : { bride: false, groom: false }
+                  ))}
+                />
                 </div>
               )}
 
-              {isMarriageFlow && currentStep === 2 && (
-                <div className="space-y-5">
-                  {[
-                    ['Bride Information', marriageCoupleFields.slice(0, 8)],
-                    ['Groom Information', marriageCoupleFields.slice(8)],
-                  ].map(([heading, fields]) => (
-                    <section key={heading} className="rounded-[24px] border border-slate-200 bg-[#f8fafc] p-4 sm:p-5">
-                      <h3 className="mb-4 text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">{heading}</h3>
-                      <div className="grid gap-4 sm:grid-cols-2">
-                        {fields.map((field) => (
-                          <label key={field.key} className={`block text-sm text-slate-700 ${field.key.includes('address') || field.key.includes('birth_place') ? 'sm:col-span-2' : ''}`}>
-                            <span className="mb-2 block font-medium">{field.label}</span>
-                            {field.key.includes('address') ? (
-                              <textarea className="input-field min-h-[90px]" value={form.serviceDetails[field.key] || ''} onChange={(event) => setForm((prev) => ({ ...prev, serviceDetails: { ...prev.serviceDetails, [field.key]: event.target.value } }))} required />
+              {(marriageStep === 'bride' || marriageStep === 'groom') && (
+                <div>
+                {[marriageStep === 'bride' ? 'Bride' : 'Groom'].map((role) => (
+                <section key={role} className="min-w-0 rounded-[24px] border border-slate-200 bg-[#f8fafc] p-4 sm:p-5">
+                  {(() => {
+                    const fields = role === 'Bride' ? marriageBrideFields : marriageGroomFields;
+                    const roleKey = role.toLowerCase();
+                    const slot = marriageCertificateScanState.slots?.[role === 'Bride' ? 0 : 1];
+                    const applied = Boolean(slot?.extractionApplied);
+                    const snapshot = marriageEditSnapshot[roleKey];
+                    const locked = applied && !snapshot;
+                    const needsReview = (field) => applied && (
+                      (field.required !== false && !String(form.serviceDetails[field.key] || '').trim())
+                      || slot?.reviewFields?.includes(field.key)
+                    );
+                    const reviewCls = (field) => (needsReview(field) ? 'border-amber-400 bg-amber-50' : '');
+                    const reviewTag = (field) => (needsReview(field)
+                      ? <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">Requires Review</span>
+                      : null);
+                    return (
+                      <>
+                        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">{role} Information</h3>
+                          {applied && (
+                            snapshot ? (
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  className="rounded-lg bg-[#0f2337] px-3 py-1.5 text-xs font-semibold text-white"
+                                  onClick={() => setMarriageEditSnapshot((current) => ({ ...current, [roleKey]: null }))}
+                                >
+                                  Save Changes
+                                </button>
+                                <button
+                                  type="button"
+                                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700"
+                                  onClick={() => {
+                                    setForm((current) => ({ ...current, serviceDetails: { ...current.serviceDetails, ...snapshot } }));
+                                    setMarriageEditSnapshot((current) => ({ ...current, [roleKey]: null }));
+                                  }}
+                                >
+                                  Cancel Editing
+                                </button>
+                              </div>
                             ) : (
-                              <input
-                                type={
-                                  field.key.includes('birthdate')
-                                    ? 'date'
-                                    : field.key.includes('age')
-                                      ? 'number'
-                                      : field.key.includes('contact')
-                                        ? 'tel'
-                                        : 'text'
-                                }
-                                min={field.key.includes('age') ? 18 : undefined}
-                                max={field.key.includes('age') ? 120 : undefined}
-                                className="input-field"
-                                value={form.serviceDetails[field.key] || ''}
-                                onChange={(event) => setForm((prev) => ({ ...prev, serviceDetails: { ...prev.serviceDetails, [field.key]: event.target.value } }))}
-                                required
-                              />
-                            )}
-                          </label>
-                        ))}
-                      </div>
-                    </section>
-                  ))}
+                              <button
+                                type="button"
+                                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                                onClick={() => setMarriageEditSnapshot((current) => ({
+                                  ...current,
+                                  [roleKey]: Object.fromEntries(fields.map((field) => [field.key, form.serviceDetails[field.key] || ''])),
+                                }))}
+                              >
+                                Edit Information
+                              </button>
+                            )
+                          )}
+                        </div>
+                        {applied && (
+                          <p className="mb-3 text-xs leading-5 text-slate-500">Filled automatically from the uploaded birth certificate. Use Edit Information to correct anything.</p>
+                        )}
+                        <div className="grid gap-4 sm:grid-cols-2">
+                          {fields.map((field) => (
+                            <label key={field.key} className={`block text-sm text-slate-700 ${field.key.includes('address') || field.key.includes('birth_place') || field.key.endsWith('full_name') || field.key.endsWith('father_name') || field.key.endsWith('mother_name') ? 'sm:col-span-2' : ''}`}>
+                              <span className="mb-2 block font-medium">{field.label}{reviewTag(field)}</span>
+                              {field.key.endsWith('_sex') ? (
+                                <select
+                                  className={`input-field ${reviewCls(field)}`}
+                                  disabled={locked}
+                                  value={form.serviceDetails[field.key] || ''}
+                                  onChange={(event) => updateMarriageField(field.key, event.target.value)}
+                                  required={field.required !== false}
+                                >
+                                  <option value="">Choose sex</option>
+                                  <option value="Female">Female</option>
+                                  <option value="Male">Male</option>
+                                </select>
+                              ) : field.key.includes('address') ? (
+                                <textarea
+                                  className={`input-field min-h-[90px] ${reviewCls(field)}`}
+                                  disabled={locked}
+                                  value={form.serviceDetails[field.key] || ''}
+                                  onChange={(event) => updateMarriageField(field.key, event.target.value)}
+                                  required={field.required !== false}
+                                />
+                              ) : (
+                                <>
+                                  <input
+                                    type={
+                                      field.key.includes('birthdate')
+                                        ? 'date'
+                                        : field.key.includes('age')
+                                          ? 'number'
+                                          : field.key.includes('contact')
+                                            ? 'tel'
+                                            : 'text'
+                                    }
+                                    min={field.key.includes('age') ? 18 : undefined}
+                                    max={field.key.includes('birthdate') ? todayIso : field.key.includes('age') ? 120 : undefined}
+                                    className={`input-field ${reviewCls(field)}`}
+                                    disabled={locked}
+                                    value={form.serviceDetails[field.key] || ''}
+                                    onChange={(event) => updateMarriageField(field.key, event.target.value)}
+                                    readOnly={field.key.includes('age')}
+                                    required={field.required !== false}
+                                  />
+                                  {field.key.includes('age') && (
+                                    <span className="mt-1 block text-xs text-slate-500">Calculated from the date of birth using Manila time.</span>
+                                  )}
+                                </>
+                              )}
+                            </label>
+                          ))}
+                        </div>
+                        <label className="mt-4 flex items-start gap-2 text-sm leading-5 text-slate-700">
+                          <input
+                            type="checkbox"
+                            className="mt-1 accent-[#0f2337]"
+                            checked={marriageDetailsConfirmed[roleKey]}
+                            disabled={Boolean(snapshot)}
+                            onChange={(event) => {
+                              const { checked } = event.target;
+                              setMarriageDetailsConfirmed((current) => ({ ...current, [roleKey]: checked }));
+                              if (checked && slot?.reviewFields?.length) {
+                                const slotIndex = role === 'Bride' ? 0 : 1;
+                                setMarriageCertificateScanState((current) => {
+                                  const currentSlot = current.slots?.[slotIndex];
+                                  if (!currentSlot?.reviewFields?.length) return current;
+                                  const slots = [...current.slots];
+                                  slots[slotIndex] = { ...currentSlot, reviewFields: [], needsReview: false };
+                                  return { ...current, slots };
+                                });
+                              }
+                            }}
+                          />
+                          <span>I reviewed and confirm the {roleKey} information is correct.</span>
+                        </label>
+                      </>
+                    );
+                  })()}
+                </section>
+                ))}
                 </div>
               )}
 
@@ -1115,7 +1720,7 @@ export default function Reservation() {
                 </div>
               )}
 
-              {(isMarriageFlow ? currentStep === 3 : (isBaptismFlow ? currentStep === 3 : currentStep === 2)) && (
+              {(isMarriageFlow ? marriageStep === 'schedule' : (isBaptismFlow ? currentStep === 3 : currentStep === 2)) && (
                 <>
                   <div className="rounded-[24px] border border-slate-200 bg-[#f8fafc] p-4 sm:p-5">
                     <div className="mb-3 flex items-center justify-between gap-3">
@@ -1166,6 +1771,7 @@ export default function Reservation() {
                           const isPastOrTooSoon = iso < minDate;
                           const isAvailable = status === 'available' && !isPastOrTooSoon;
                           const isFull = status === 'full' && !isPastOrTooSoon;
+                          const closureName = dateStatuses[iso]?.closure_name;
 
                           let bgCls = 'border border-slate-200 bg-slate-100 text-slate-400';
                           if (isAvailable) bgCls = 'border border-emerald-300 bg-emerald-100 text-emerald-800';
@@ -1177,15 +1783,7 @@ export default function Reservation() {
                               key={iso}
                               type="button"
                               disabled={!isAvailable}
-                              title={
-                                isFull
-                                  ? 'Fully booked'
-                                  : isPastOrTooSoon
-                                    ? 'Not available'
-                                    : isAvailable
-                                      ? 'Available — click to select'
-                                      : 'Not available for this service'
-                              }
+                              title={`${isFull ? 'Fully booked' : isPastOrTooSoon ? 'Not available' : isAvailable ? 'Available — click to select' : 'Not available for this service'}${closureName ? `; closure: ${closureName}` : ''}`}
                               className={`h-11 rounded-xl text-xs font-semibold transition ${bgCls} ${
                                 isAvailable ? 'cursor-pointer hover:brightness-95' : 'cursor-not-allowed'
                               }`}
@@ -1223,25 +1821,29 @@ export default function Reservation() {
                         <div className="grid gap-2 sm:grid-cols-2">
                           {slotItems.map((slot) => {
                             const isAvailable = slot.status === 'available';
+                            const isFull = slot.status === 'full';
+                            const isClosed = slot.status === 'closed';
+                            const isPastSlot = slot.status === 'past';
                             const isSelected = form.reservation_time === slot.time;
                             const base = 'w-full rounded-xl border px-4 py-3 text-left text-sm font-medium transition';
                             const cls = isAvailable
                               ? `bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100 ${isSelected ? 'ring-2 ring-emerald-500' : ''}`
-                              : 'border-red-300 bg-red-50 text-red-800 cursor-not-allowed';
+                              : isFull
+                                ? 'border-red-300 bg-red-50 text-red-800 cursor-not-allowed'
+                                : 'border-slate-300 bg-slate-100 text-slate-600 cursor-not-allowed';
                             return (
                               <button
                                 key={slot.time}
                                 type="button"
                                 disabled={!isAvailable}
+                                title={isClosed ? `Closed${slot.closure_name ? `: ${slot.closure_name}` : ''}${slot.closure_reason ? ` — ${slot.closure_reason}` : ''}` : isFull ? 'Fully booked' : isPastSlot ? 'Past' : 'Available'}
                                 className={`${base} ${cls}`}
                                 onClick={() => setForm({ ...form, reservation_time: slot.time })}
                               >
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-base">{formatSlotTime(slot.time)}</span>
-                                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${isAvailable ? 'bg-emerald-200 text-emerald-900' : 'bg-red-200 text-red-900'}`}>
-                                    {form.service_type === 'Mass Intention'
-                                      ? (isAvailable ? 'Available' : 'Full')
-                                      : (isAvailable ? 'Available' : 'Full')}
+                                  <span className={`max-w-[65%] truncate rounded-full px-2 py-0.5 text-[10px] font-semibold ${isAvailable ? 'bg-emerald-200 text-emerald-900' : isFull ? 'bg-red-200 text-red-900' : 'bg-slate-200 text-slate-700'}`}>
+                                    {isAvailable ? 'Available' : isFull ? 'Full' : isClosed ? `Closed${slot.closure_name ? `: ${slot.closure_name}` : ''}` : isPastSlot ? 'Past' : 'Not available'}
                                   </span>
                                 </div>
                               </button>
@@ -1262,16 +1864,91 @@ export default function Reservation() {
                 </>
               )}
 
-              {(isMarriageFlow ? currentStep === 4 : (isBaptismFlow ? currentStep === 4 : currentStep === 3)) && (
+              {isMarriageFlow && activeMarriageRequirementGroup && (
                 <div className="space-y-5">
-                  <DocumentUpload requirements={docRequirements} initialFiles={uploadedFiles} onFilesChange={setUploadedFiles} />
+                  <DocumentUpload
+                    title={activeMarriageRequirementGroup.title}
+                    showCompletionCount
+                    completionLabel
+                    completionTotal={activeMarriageRequirementGroup.total}
+                    requirements={activeMarriageRequirementGroup.requirements}
+                    initialFiles={uploadedFiles}
+                    onFilesChange={setUploadedFiles}
+                    verificationContext={marriageRequirementVerificationContext}
+                    verificationStatuses={marriageRequirementVerifications}
+                    onVerificationStatusesChange={updateMarriageRequirementVerifications}
+                    providedTypes={activeMarriageRequirementGroup.step === 'brideRequirements'
+                      ? ['bride_birth_certificate']
+                      : activeMarriageRequirementGroup.step === 'groomRequirements'
+                        ? ['groom_birth_certificate']
+                        : []}
+                    managedTypes={activeMarriageRequirementGroup.step === 'brideRequirements'
+                      ? ['bride_birth_certificate']
+                      : activeMarriageRequirementGroup.step === 'groomRequirements'
+                        ? ['groom_birth_certificate']
+                        : []}
+                    onReplaceRequest={(documentType) => handleManagedBirthCertificateAction(documentType, 'replace')}
+                    onRemoveRequest={(documentType) => handleManagedBirthCertificateAction(documentType, 'remove')}
+                  />
 
+                  <div className="rounded-[24px] border border-[#d7b57a] bg-[#fffaf0] p-4 sm:p-5">
+                    <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#775b25]">Before you continue</p>
+                    <p className="mt-3 text-sm text-slate-700">
+                      Complete all {activeMarriageRequirementGroup.title.toLowerCase()} to continue. Birth certificates are reused from their information steps.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!isMarriageFlow && (isBaptismFlow ? currentStep === 4 : currentStep === 3) && (
+                <div className="space-y-5">
+                  {form.service_type === 'Mass Intention' ? (
+                    <MassIntentionReceiptUpload
+                      file={uploadedFiles.payment_receipt || null}
+                      onFileChange={(file) => setUploadedFiles((current) => {
+                        const next = { ...current };
+                        if (file) next.payment_receipt = file;
+                        else delete next.payment_receipt;
+                        return next;
+                      })}
+                      validation={massIntentionReceiptValidation}
+                      onValidationChange={setMassIntentionReceiptValidation}
+                      validationStageId={massIntentionValidationStageId}
+                      onValidationStageIdChange={setMassIntentionValidationStageId}
+                      consentGranted={massIntentionOcrConsent}
+                      onConsentChange={setMassIntentionOcrConsent}
+                    />
+                  ) : (
+                    <DocumentUpload
+                      requirements={docRequirements}
+                      initialFiles={uploadedFiles}
+                      onFilesChange={(nextFiles) => {
+                        setUploadedFiles(nextFiles);
+                        setBaptismUploadStates((current) => Object.fromEntries(
+                          Object.entries(current).filter(([documentType]) => (
+                            nextFiles[documentType] === uploadedFiles[documentType]
+                          ))
+                        ));
+                      }}
+                      uploadStates={baptismUploadStates}
+                      uploadStatusMode
+                      lockedTypes={baptismSubmissionComplete ? docRequirements.map((document) => document.type) : []}
+                    />
+                  )}
                   <div className="rounded-[24px] border border-[#d7b57a] bg-[#fffaf0] p-4 sm:p-5">
                     <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#775b25]">Before you continue</p>
                     <ul className="mt-3 space-y-2 text-sm text-slate-700">
                       <li>• Confirm your selected date and time.</li>
-                      <li>• Upload all required documents before submitting.</li>
-                      <li>• Your request will be reviewed by the parish office.</li>
+                      <li>• {baptismSubmissionComplete
+                        ? 'All submitted documents were successfully uploaded.'
+                        : form.service_type === 'Mass Intention'
+                          ? 'Upload the payment receipt and wait for validation to pass before continuing.'
+                          : 'Upload all required documents before submitting.'}</li>
+                      <li>• {form.service_type === 'Mass Intention'
+                        ? 'When the parish-authorized booking policy is active, eligible reservations are automatically approved after receipt and schedule checks. Parish staff must still confirm actual payment.'
+                        : isBaptismFlow
+                          ? 'Baptism reservations are automatically approved after information, document upload, schedule, and capacity checks. Documents are checked for upload validity only; no OCR or document verification is performed.'
+                          : 'Your request will be reviewed by the parish office.'}</li>
                     </ul>
                   </div>
                 </div>
@@ -1292,6 +1969,8 @@ export default function Reservation() {
                           <div className="mt-1 font-semibold text-[#0f2337]">Mass Intention Fee: ₱100.00</div>
                           <div className="mt-1 text-sm text-slate-700">Payment method: GCash</div>
                           <div className="mt-1 text-sm text-slate-700">Payment Receipt: {uploadedFiles.payment_receipt ? 'Uploaded' : 'Missing'}</div>
+                          <div className="mt-1 text-sm text-slate-700">Receipt Validation: {massIntentionReceiptValidation.file === uploadedFiles.payment_receipt ? massIntentionReceiptValidation.status : 'Awaiting Upload'}</div>
+                          <div className="mt-1 text-sm text-slate-700">Detected Amount: {massIntentionReceiptValidation.file === uploadedFiles.payment_receipt ? massIntentionReceiptValidation.detected_amount || 'Not detected' : 'Not detected'}</div>
                         </div>
                       )}
                       <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
@@ -1307,7 +1986,7 @@ export default function Reservation() {
                         <ul className="mt-2 min-w-0 space-y-2">
                           {Object.entries(form.serviceDetails || {}).map(([key, value]) => {
                             if (!String(value || '').trim()) return null;
-                            const label = (SERVICE_DETAIL_FIELDS[form.service_type] || []).find((item) => item.key === key)?.label || key;
+                            const label = getServiceDetailLabel(form.service_type, key);
                             return (
                               <li key={key} className="min-w-0 border-b border-slate-100 pb-2 last:border-0 last:pb-0 sm:grid sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:gap-2">
                                 <span className="block text-xs font-semibold text-slate-600 sm:text-sm">{label}</span>
@@ -1318,18 +1997,49 @@ export default function Reservation() {
                         </ul>
                       </div>
                       <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
-                        <div className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Uploaded Requirements</div>
-                        <div className="mt-2 flex flex-wrap gap-2">
-                          {Object.keys(uploadedFiles).length > 0 ? (
-                            Object.keys(uploadedFiles).map((docType) => (
-                              <span key={docType} className="max-w-full break-words rounded-lg bg-emerald-100 px-2.5 py-1.5 text-xs font-medium text-emerald-700">
-                                {(docRequirements.find((document) => document.type === docType)?.name || docType).replace(/_/g, ' ')}
-                              </span>
-                            ))
-                          ) : (
-                            <span className="text-slate-500">No documents uploaded yet.</span>
-                          )}
+                        <div className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">
+                          {isBaptismFlow ? 'Document Upload Status' : 'Uploaded Requirements'}
                         </div>
+                        {isBaptismFlow ? (
+                          <div className="mt-2 space-y-2">
+                            {docRequirements.map((requirement) => {
+                              const file = uploadedFiles[requirement.type];
+                              const uploadState = baptismUploadStates[requirement.type];
+                              return (
+                                <div key={requirement.type} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 p-2.5">
+                                  <span className="min-w-0 flex-1">
+                                    <strong className="block text-xs font-semibold text-slate-700">{requirement.name}</strong>
+                                    <span className="block break-all text-xs text-slate-500">{file?.name || (requirement.required ? 'Required document missing' : 'Optional document not selected')}</span>
+                                  </span>
+                                  <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                                    uploadState?.status === 'error' ? 'text-rose-700' : 'text-emerald-700'
+                                  }`} role="status" aria-live="polite">
+                                    {uploadState?.status === 'uploading' ? (
+                                      <span aria-hidden="true" className="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-emerald-600 border-t-transparent" />
+                                    ) : uploadState?.status === 'success' ? (
+                                      <span aria-hidden="true" className="font-bold">✓</span>
+                                    ) : uploadState?.status === 'error' ? (
+                                      <span aria-hidden="true" className="font-bold">!</span>
+                                    ) : null}
+                                    {uploadState?.message || (file ? 'Uploaded' : requirement.required ? 'Missing' : 'Optional')}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            {Object.keys(uploadedFiles).length > 0 ? (
+                              Object.keys(uploadedFiles).map((docType) => (
+                                <span key={docType} className="max-w-full break-words rounded-lg bg-emerald-100 px-2.5 py-1.5 text-xs font-medium text-emerald-700">
+                                  {(docRequirements.find((document) => document.type === docType)?.name || docType).replace(/_/g, ' ')}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-slate-500">No documents uploaded yet.</span>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
                         <label className="mb-2 block text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Notes</label>
@@ -1344,17 +2054,23 @@ export default function Reservation() {
                 </div>
               )}
 
-              {isMarriageFlow && currentStep === 5 && (
+              {marriageStep === 'review' && (
                 <div className="min-w-0 space-y-4 sm:space-y-5">
                   <div className="min-w-0 w-full max-w-full overflow-hidden rounded-2xl border border-slate-200 bg-[#f8fafc] p-3 sm:rounded-[24px] sm:p-5">
                     <h3 className="mb-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500 sm:tracking-[0.18em]">Review Marriage Request</h3>
                     <div className="min-w-0 w-full max-w-full space-y-3 text-sm text-slate-700 sm:space-y-4">
                       <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
-                        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Service Type</p>
+                        <div className="flex items-center justify-between gap-3">
+                          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Reservation Service</p>
+                          {renderReviewEditButton('service')}
+                        </div>
                         <p className="mt-1 font-semibold text-[#0f2337]">{SERVICE_LABELS[form.service_type] || form.service_type}</p>
                       </div>
                       <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
-                        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Personal Information</p>
+                        <div className="flex items-center justify-between gap-3">
+                          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Applicant Information</p>
+                          {renderReviewEditButton('bride')}
+                        </div>
                         <div className="mt-2 space-y-2">
                           {marriagePersonalFields.map(([key, label]) => (
                             <p key={key} className="grid min-w-0 grid-cols-1 border-b border-slate-100 pb-2 last:border-0 last:pb-0 sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:gap-2">
@@ -1364,40 +2080,30 @@ export default function Reservation() {
                           ))}
                         </div>
                       </div>
-                      {[
-                        ['Bride Information', marriageCoupleFields.slice(0, 6)],
-                        ['Groom Information', marriageCoupleFields.slice(6)],
-                      ].map(([heading, fields]) => (
-                        <div key={heading} className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
-                          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">{heading}</p>
-                          <div className="mt-2 space-y-2">
-                            {fields.map((field) => (
-                              <p key={field.key} className="grid min-w-0 grid-cols-1 border-b border-slate-100 pb-2 last:border-0 last:pb-0 sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:gap-2">
-                                <strong className="block min-w-0 text-xs text-slate-600 sm:text-sm">{field.label}</strong>
-                                <span className="mt-0.5 block min-w-0 break-words leading-5 sm:mt-0">{form.serviceDetails[field.key] || 'Not provided'}</span>
-                              </p>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
+                      {renderMarriageInformationReview('Bride Information', marriageBrideFields, 'bride')}
+                      {renderMarriageRequirementReview('Bride Requirements', marriageRequirementGroups[0], 'brideRequirements')}
+                      {renderMarriageInformationReview('Groom Information', marriageGroomFields, 'groom')}
+                      {renderMarriageRequirementReview('Groom Requirements', marriageRequirementGroups[1], 'groomRequirements')}
+                      {renderMarriageRequirementReview('Shared Requirements', marriageRequirementGroups[2], 'sharedRequirements')}
                       <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
-                        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Date &amp; Time</p>
+                        <label className="mb-2 block text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Marriage Details</label>
+                        <textarea
+                          className="input-field min-h-[80px] min-w-0 resize-y"
+                          value={form.requirements}
+                          onChange={(event) => setForm((current) => ({ ...current, requirements: event.target.value }))}
+                          placeholder="Additional marriage details or notes (optional)"
+                        />
+                      </div>
+                      <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Selected Date and Time</p>
+                          {renderReviewEditButton('schedule')}
+                        </div>
                         <p className="mt-1 break-words font-semibold leading-5 text-[#0f2337]">
                           {form.reservation_date ? new Date(form.reservation_date + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) : 'Not selected'}
                           {' · '}
                           {form.reservation_time ? formatSlotTime(form.reservation_time) : 'Not selected'}
                         </p>
-                      </div>
-                      <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
-                        <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Marriage Requirements</p>
-                        <div className="mt-2 space-y-2">
-                          {docRequirements.map((document) => (
-                            <p key={document.type} className="grid min-w-0 grid-cols-1 border-b border-slate-100 pb-2 last:border-0 last:pb-0 sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:gap-2">
-                              <strong className="block min-w-0 text-xs text-slate-600 sm:text-sm">{document.name}</strong>
-                              <span className="mt-0.5 block min-w-0 break-all leading-5 sm:mt-0">{uploadedFiles[document.type]?.name || 'Missing'}</span>
-                            </p>
-                          ))}
-                        </div>
                       </div>
                     </div>
                   </div>
@@ -1418,25 +2124,31 @@ export default function Reservation() {
                     <li>• Confirm your service and personal details.</li>
                     <li>• Choose an available date and time.</li>
                     <li>• Upload all required documents.</li>
-                    <li>• Review and submit for parish review.</li>
+                    <li>• {isBaptismFlow ? 'Review and submit for automatic approval.' : 'Review and submit for parish review.'}</li>
                   </ul>
                 </div>
               )}
 
               <div className="flex flex-col gap-3 sm:flex-row">
-                {currentStep > 0 && (
-                  <button type="button" className="btn-outline flex-1" onClick={handleBackStep}>
+                {baptismSubmissionComplete ? (
+                  <button type="button" className="btn-primary flex-1" onClick={finishBaptismSubmission}>
+                    Done
+                  </button>
+                ) : currentStep > 0 && (
+                  <button type="button" className="btn-outline flex-1" onClick={handleBackStep} disabled={uploadingDocs}>
                     Back
                   </button>
                 )}
-                {currentStep < activeSteps.length - 1 ? (
-                  <button type="button" className="btn-primary flex-1" onClick={handleNextStep}>
-                    Next
-                  </button>
-                ) : (
-                  <button type="button" className="btn-primary flex-1" onClick={handleSubmit} disabled={uploadingDocs}>
-                    {uploadingDocs ? 'Submitting...' : isMarriageFlow ? 'Submit Request' : isBaptismFlow ? 'Submit Baptism Reservation' : 'Submit Reservation'}
-                  </button>
+                {!baptismSubmissionComplete && (
+                  currentStep < activeSteps.length - 1 ? (
+                    <button type="button" className="btn-primary flex-1" onClick={handleNextStep}>
+                      Next
+                    </button>
+                  ) : (
+                    <button type="button" className="btn-primary flex-1" onClick={handleSubmit} disabled={uploadingDocs}>
+                      {uploadingDocs ? 'Submitting...' : isMarriageFlow ? 'Submit Reservation' : isBaptismFlow ? 'Submit Baptism Reservation' : 'Submit Reservation'}
+                    </button>
+                  )
                 )}
               </div>
             </div>
@@ -1468,6 +2180,7 @@ export default function Reservation() {
               {visibleReservations.map((r) => {
                 const docs = reservationDocuments[r.id] || [];
                 const verifiedCount = docs.filter(d => d.status === 'Verified').length;
+                const isMarriageReservation = r.service_type === 'Marriage';
                 const rejectedCount = docs.filter(d => d.status === 'Rejected').length;
                 const docPendingCount = docs.filter(d => d.status === 'Pending').length;
                 const totalDocs = docs.length;
@@ -1486,7 +2199,12 @@ export default function Reservation() {
                       ) : totalDocs > 0 ? (
                         <div className="space-y-2">
                           <div className="flex flex-wrap gap-2 text-[11px] font-medium">
-                            <span className="rounded-full bg-emerald-100 px-2 py-1 text-emerald-700">Verified {verifiedCount}</span>
+                            <span className="rounded-full bg-emerald-100 px-2 py-1 text-emerald-700">
+                              {isMarriageReservation ? 'Automated OCR Passed' : 'Verified'} {verifiedCount}
+                            </span>
+                            {isMarriageReservation && verifiedCount > 0 && (
+                              <span className="rounded-full bg-blue-100 px-2 py-1 text-blue-800">Authenticity: not verified</span>
+                            )}
                             <span className="rounded-full bg-amber-100 px-2 py-1 text-amber-700">Pending {docPendingCount}</span>
                             <span className="rounded-full bg-rose-100 px-2 py-1 text-rose-700">Rejected {rejectedCount}</span>
                           </div>
@@ -1645,6 +2363,52 @@ export default function Reservation() {
             )}
             <div className="rounded-xl border border-[#f1e9da] bg-white p-4">
               <h4 className="text-xs font-semibold uppercase tracking-[0.16em] text-[#8d7957]">Documents</h4>
+              {viewing.service_type === 'Funeral' && (
+                <div className="mt-3 rounded-xl border border-[#f1e9da] bg-[#fdfbf7] p-3">
+                  <p className="font-medium text-[#2f2a22]">
+                    Requirements status: {reservationDocumentSummaries[viewing.id]?.complete
+                      ? 'All applicable requirements verified'
+                      : 'Requirements still need to be submitted or verified'}
+                  </p>
+                  {(reservationDocumentRequirements[viewing.id] || [])
+                    .filter((requirement) => requirement.required)
+                    .map((requirement) => {
+                      const docs = reservationDocuments[viewing.id] || [];
+                      const uploaded = docs.find((doc) => doc.document_type === requirement.type);
+                      const status = uploaded?.status || 'Missing';
+                      const uploadKey = `${viewing.id}:${requirement.type}`;
+                      return (
+                        <div key={requirement.type} className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#eee5d5] pt-2">
+                          <span className="text-[#5b5344]">{requirement.name}</span>
+                          <span className="flex items-center gap-2">
+                            <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                              status === 'Verified'
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : status === 'Rejected' || status === 'Missing'
+                                  ? 'bg-rose-100 text-rose-700'
+                                  : 'bg-amber-100 text-amber-700'
+                            }`}>{status}</span>
+                            {['Missing', 'Rejected'].includes(status) && (
+                              <button
+                                type="button"
+                                disabled={uploadingRequirement === uploadKey}
+                                onClick={() => handleDocumentReplace(viewing.id, requirement.type)}
+                                className="rounded-lg bg-[#b18a45] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#967338] disabled:opacity-50"
+                              >
+                                {uploadingRequirement === uploadKey
+                                  ? 'Uploading...'
+                                  : status === 'Rejected' ? 'Replace' : 'Upload Requirements'}
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  <p className="mt-3 text-xs leading-5 text-[#817663]">
+                    Uploading a document does not mark it verified. The parish office reviews each requirement.
+                  </p>
+                </div>
+              )}
               {loadingDocs[viewing.id] ? (
                 <p className="mt-2 text-[#9a8f78]">Loading uploaded documents...</p>
               ) : documentLoadErrors[viewing.id] ? (
@@ -1670,13 +2434,19 @@ export default function Reservation() {
                       </span>
                       <div className="flex shrink-0 items-center gap-2">
                         <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
-                          d.status === 'Verified'
+                          viewing.service_type === 'Baptism' && d.status === 'Pending'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : d.status === 'Verified'
                             ? 'bg-emerald-100 text-emerald-700'
                             : d.status === 'Rejected'
                               ? 'bg-rose-100 text-rose-700'
                               : 'bg-amber-100 text-amber-700'
                         }`}>
-                          {d.status}
+                          {viewing.service_type === 'Marriage' && d.status === 'Verified'
+                            ? 'Automated OCR Passed'
+                            : viewing.service_type === 'Baptism' && d.status === 'Pending'
+                              ? 'Uploaded'
+                            : d.status}
                         </span>
                         <button
                           type="button"

@@ -22,7 +22,7 @@ function AppointmentStatusBadge({ status }) {
 
 export default function AdminAppointments() {
   const [items, setItems] = useState([]);
-  const [filter, setFilter] = useState('Pending');
+  const [filter, setFilter] = useState('All');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [remarks, setRemarks] = useState({});

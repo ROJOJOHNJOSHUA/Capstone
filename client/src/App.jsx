@@ -39,6 +39,10 @@ import Reports from './pages/admin/Reports';
 import SMSLogs from './pages/admin/SMSLogs';
 import ParishCalendar from './pages/admin/ParishCalendar';
 import SystemLogs from './pages/admin/SystemLogs';
+import ChurchSchedule from './pages/admin/ChurchSchedule';
+import HolidaysClosures from './pages/admin/HolidaysClosures';
+import OrganizationalStructure from './pages/admin/OrganizationalStructure';
+import PriestContact from './pages/admin/PriestContact';
 
 // Error / access pages
 import Unauthorized from './pages/Unauthorized';
@@ -269,6 +273,38 @@ export default function App() {
         element={
           <AdminRoute>
             <Reports />
+          </AdminRoute>
+        }
+      />
+      <Route
+        path="/admin/parish-management/schedules"
+        element={
+          <AdminRoute>
+            <ChurchSchedule />
+          </AdminRoute>
+        }
+      />
+      <Route
+        path="/admin/parish-management/closures"
+        element={
+          <AdminRoute>
+            <HolidaysClosures />
+          </AdminRoute>
+        }
+      />
+      <Route
+        path="/admin/parish-management/organization"
+        element={
+          <AdminRoute>
+            <OrganizationalStructure />
+          </AdminRoute>
+        }
+      />
+      <Route
+        path="/admin/parish-management/priest-contact"
+        element={
+          <AdminRoute>
+            <PriestContact />
           </AdminRoute>
         }
       />

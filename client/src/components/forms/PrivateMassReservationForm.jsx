@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import DocumentUpload from "./DocumentUpload";
+import useParishSchedules from "../../hooks/useParishSchedules";
 import {
   checkAvailability,
   checkMonthlyAvailability,
   createReservation,
   getDocumentRequirements,
+  verifyPrivateMassId,
 } from "../../services/api";
+import { createOcrSubmissionId } from "../../utils/birthCertificateOcr";
 import {
   SERVICE_LABELS,
-  SERVICE_SCHEDULE,
   SERVICE_REQUIREMENTS,
   SERVICE_TYPES,
   PARISH_LOCATION,
@@ -89,6 +91,7 @@ export default function PrivateMassReservationForm({
   onSubmitted,
   onServiceChange,
 }) {
+  const parishSchedules = useParishSchedules();
   const [step, setStep] = useState(0);
   const [details, setDetails] = useState({
     fullname: user?.fullname || "",
@@ -113,6 +116,12 @@ export default function PrivateMassReservationForm({
   const [slots, setSlots] = useState([]);
   const [requirements, setRequirements] = useState([]);
   const [files, setFiles] = useState({});
+  const [idConsent, setIdConsent] = useState(false);
+  const [idStageId, setIdStageId] = useState(() => createOcrSubmissionId());
+  const [idVerification, setIdVerification] = useState({
+    status: "INCOMPLETE",
+    message: "Upload a valid ID and consent to name verification.",
+  });
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const minimumDate = privateMassMinimumDate();
@@ -138,15 +147,60 @@ export default function PrivateMassReservationForm({
       .catch(() => setSlots([]));
   }, [date]);
 
+  useEffect(() => {
+    let active = true;
+    const file = files.valid_id;
+    if (!file) {
+      setIdVerification({
+        status: "INCOMPLETE",
+        message: "Upload a valid ID to continue.",
+      });
+      return () => {
+        active = false;
+      };
+    }
+    if (!idConsent) {
+      setIdVerification({
+        status: "INCOMPLETE",
+        message: "Consent to ID name verification is required.",
+      });
+      return () => {
+        active = false;
+      };
+    }
+
+    setIdVerification({ status: "checking", message: "Checking the name on your ID..." });
+    verifyPrivateMassId(file, {
+      validationStageId: idStageId,
+      onProgress: (message) => {
+        if (active) setIdVerification({ status: "checking", message });
+      },
+    })
+      .then((result) => {
+        if (active) setIdVerification(result);
+      })
+      .catch((verificationError) => {
+        if (active) {
+          setIdVerification({
+            status: "ERROR",
+            message: verificationError.message || "ID verification could not be completed. Retry the check.",
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [files.valid_id, idConsent, idStageId]);
+
   const update = (key, value) =>
     setDetails((current) => ({ ...current, [key]: value }));
-  const validate = () => {
+  const validate = (targetStep = step) => {
     if (
-      step === 1 &&
+      targetStep === 1 &&
       (!details.fullname.trim() || !details.contact_number.trim())
     )
       return "Full Name and Contact Number are required.";
-    if (step === 2) {
+    if (targetStep === 2) {
       if (!details.purpose)
         return "Please select the purpose of the Private Mass.";
       const required = (purposeFields[details.purpose] || []).filter(
@@ -155,7 +209,7 @@ export default function PrivateMassReservationForm({
       if (required.some(([key]) => !String(purposeDetails[key] || "").trim()))
         return "Please complete all required purpose details.";
     }
-    if (step === 3) {
+    if (targetStep === 3) {
       if (!details.location_type)
         return "Please select the Private Mass location.";
       if (
@@ -167,19 +221,32 @@ export default function PrivateMassReservationForm({
       )
         return "Please complete all required location and contact details.";
     }
-    if (step === 4 && (!date || date < minimumDate || !time))
+    if (targetStep === 4 && (!date || date < minimumDate || !time))
       return "Please select a Private Mass date at least one week in advance and choose a time.";
     if (
-      step === 4 &&
+      targetStep === 4 &&
       !slots.some((slot) => slot.time === time && slot.status === "available")
     )
       return "Please select an available Private Mass time.";
-    if (step === 4 || step === 5) {
+    if (targetStep === 4 || targetStep === 5) {
       const missing = activeRequirements.filter(
         (item) => item.required && !files[item.type],
       );
       if (missing.length)
         return `Please upload: ${missing.map((item) => item.name).join(", ")}.`;
+      if (idVerification.status !== "PASS") {
+        if (idVerification.status === "checking") return "Please wait for ID verification to finish.";
+        if (idVerification.status === "FAILED") {
+          return "ID verification failed. The name on your uploaded ID does not match your registered name. Please upload your own valid ID.";
+        }
+        if (idVerification.status === "REUPLOAD REQUIRED") {
+          return "Unable to read your uploaded ID. Please upload a clearer image or document.";
+        }
+        if (idVerification.status === "ERROR") {
+          return "ID verification could not be completed. Retry the check before submitting.";
+        }
+        return "Consent to ID name verification is required before submitting.";
+      }
     }
     return "";
   };
@@ -213,6 +280,7 @@ export default function PrivateMassReservationForm({
       payload.append("serviceDetails", JSON.stringify(serviceDetails));
       payload.append("requirements", `Private Mass: ${details.purpose}`);
       payload.append("valid_id", files.valid_id);
+      payload.append("id_validation_stage_id", idStageId);
       await createReservation(payload);
       onSubmitted();
       onClose();
@@ -332,7 +400,7 @@ export default function PrivateMassReservationForm({
                 <span className="font-semibold text-[#0f2337]">
                   Parish schedule:
                 </span>{" "}
-                {SERVICE_SCHEDULE["Private Mass"]}
+                {parishSchedules.loading ? "Loading…" : parishSchedules.error ? `Schedule information unavailable: ${parishSchedules.error}` : parishSchedules.getScheduleText("Private Mass")}
               </div>
               <div className="mt-1">
                 <span className="font-semibold text-[#0f2337]">
@@ -559,8 +627,56 @@ export default function PrivateMassReservationForm({
             <div className="mt-6">
               <DocumentUpload
                 requirements={activeRequirements}
-                onFilesChange={setFiles}
+                onFilesChange={(nextFiles) => {
+                  if (nextFiles.valid_id !== files.valid_id) {
+                    setIdStageId(createOcrSubmissionId());
+                    setIdVerification({
+                      status: "INCOMPLETE",
+                      message: "Upload and verify your valid ID.",
+                    });
+                  }
+                  setFiles(nextFiles);
+                }}
               />
+            </div>
+            <div className="mt-4 rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
+              <label className="flex items-start gap-2 text-sm leading-5 text-slate-700">
+                <input
+                  type="checkbox"
+                  className="mt-1 accent-[#0f2337]"
+                  checked={idConsent}
+                  onChange={(event) => {
+                    setIdConsent(event.target.checked);
+                    setIdStageId(createOcrSubmissionId());
+                    setIdVerification({
+                      status: "INCOMPLETE",
+                      message: "ID verification will run after consent is confirmed.",
+                    });
+                  }}
+                />
+                <span>
+                  Allow scan
+                </span>
+              </label>
+              <div
+                className={`mt-3 flex items-start gap-2 text-sm leading-5 ${
+                  idVerification.status === "PASS" ? "text-emerald-700" :
+                  ["FAILED", "REUPLOAD REQUIRED", "ERROR"].includes(idVerification.status) ? "text-rose-700" :
+                  idVerification.status === "checking" ? "text-emerald-700" :
+                  "text-slate-600"
+                }`}
+                role="status"
+                aria-live="polite"
+              >
+                {idVerification.status === "checking" && (
+                  <span
+                    aria-hidden="true"
+                    className="mt-0.5 inline-block h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-emerald-600 border-t-transparent"
+                  />
+                )}
+                {idVerification.status === "PASS" && <span aria-hidden="true">✓</span>}
+                <span>{idVerification.message}</span>
+              </div>
             </div>
           </div>
         )}
@@ -631,6 +747,10 @@ export default function PrivateMassReservationForm({
                   <span className="min-w-0 break-all leading-5">{files[item.type]?.name || "Missing"}</span>
                 </p>
               ))}
+              <p className="mt-2 grid min-w-0 grid-cols-1 gap-0.5 sm:grid-cols-[minmax(0,9rem)_minmax(0,1fr)] sm:gap-2">
+                <strong className="text-xs text-slate-600 sm:text-sm">ID Verification</strong>
+                <span className="break-words leading-5">{idVerification.message}</span>
+              </p>
             </div>
           </div>
         )}

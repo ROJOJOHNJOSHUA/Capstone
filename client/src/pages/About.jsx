@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Footer from '../components/footer/Footer';
 import Navbar from '../components/navbar/Navbar';
 import Modal from '../components/forms/Modal';
+import OrganizationTree from '../components/OrganizationTree';
+import { getPublicParishInfo } from '../services/api';
+import { formatParishScheduleText } from '../hooks/useParishSchedules';
 import { PARISH_LOCATION } from '../utils/constants';
 
-const schedule = [['Monday', '6:00 AM'], ['Tuesday', 'Closed'], ['Wednesday', '6:00 AM'], ['Thursday', '6:00 AM'], ['Friday', '6:00 AM'], ['Saturday', '6:00 AM'], ['Sunday', '6:00 AM / 8:00 AM']];
 const infoCards = [
   ['Parish History', 'Learn about our journey and heritage.', '⌂'],
   ['Our Leadership', 'Meet our parish priest and pastoral leaders.', '✦'],
@@ -37,163 +39,56 @@ const leadershipTimeline = [
   { name: 'REV. FR. SIPLICIO DIÑO', location: 'Bulusan, Sorsogon', tenure: 'May 14, 1916 - Sept 23, 1920', image: '/diocese.png' },
 ];
 
-const organizationImages = {
-  priest: '/diocese.png',
-  ppc: ['/person.png', '/person.png'],
-  secretary: ['/person.png', '/person.png'],
-  parish: ['/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png'],
-  pfc: ['/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png', '/person.png'],
-};
+const WEEK_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-const withOrganizationProfiles = (members, images) => members.map((member, index) => ({
-  name: member.name,
-  image: images[index],
-}));
-
-const organizationMembers = {
-  priest: { name: 'REV. FR. ARNEL D. AYO', image: organizationImages.priest, position: 'Priest' },
-  ppc: [
-    { name: 'Jaime Marchan', image: organizationImages.ppc[0], position: 'Vice Chairman' },
-    { name: 'Jaice Marbida', image: organizationImages.ppc[1], position: 'Secretary' },
-  ],
-  secretary: [
-    { name: 'Desiree Lindio', image: organizationImages.secretary[0] },
-    { name: 'Emalyn Guamos', image: organizationImages.secretary[1] },
-  ],
-  parish: [
-    { name: 'Mr & Mrs. Ric Pedrosa', image: organizationImages.parish[0], position: 'Family & Human Life' },
-    { name: 'Divinia Maquiñana', image: organizationImages.parish[1], position: 'Laity' },
-    { name: 'Aira Valladolid', image: organizationImages.parish[2], position: 'Youth' },
-    { name: 'Virgie Casulla', image: organizationImages.parish[3], position: 'Worship' },
-    { name: 'Ning Rubis', image: organizationImages.parish[4], position: 'Worship' },
-    { name: 'Nancy Coterte', image: organizationImages.parish[5], position: 'Education' },
-    { name: 'Bernie Obcigan', image: organizationImages.parish[6], position: 'Service' },
-    { name: 'Juan Lubinno Jr.', image: organizationImages.parish[7], position: 'Temporality' },
-    { name: 'Lovely Martin Junelyn', image: organizationImages.parish[8], position: 'Media For Evangelizaton' },
-     ],
-  pfc: [
-    { name: 'Joy Azul', image: organizationImages.pfc[0], position: 'Chairman' },
-    { name: 'Meena Endaya', image: organizationImages.pfc[1], position: 'Secretary' },
-    { name: 'Julieta Mansanes', image: organizationImages.pfc[2], position: 'Treasurer' },
-    { name: 'Ma. Angela Pesebre', image: organizationImages.pfc[3], position: 'Auditor' },
-    { name: 'Anthony Fortuno', image: organizationImages.pfc[4], position: 'Member' },
-    { name: 'Noeme Ibo', image: organizationImages.pfc[5], position: 'Member' },
-    { name: 'Yuette Barrameda', image: organizationImages.pfc[6], position: 'Member' },
-  ],
-};
-
-function OrganizationProfile({ member, position, emphasis = false, compact = false }) {
-  return (
-    <article className={`relative z-10 flex h-[104px] w-[88px] shrink-0 flex-col items-center overflow-hidden rounded-lg border bg-white p-1.5 text-center shadow-[0_4px_12px_rgba(83,65,34,0.07)] ${emphasis ? 'border-[#d7b57a]' : 'border-[#e6ddcf]'}`}>
-      <img src={member.image || '/diocese.png'} alt={member.name} className="h-12 w-12 shrink-0 rounded-md object-contain" />
-      <p className="mt-1 h-8 line-clamp-4 text-[7px] font-bold uppercase leading-tight tracking-[0.03em] text-[#273746]">{member.name}</p>
-      <p className="mt-auto pt-1.5 text-[7px] font-semibold uppercase leading-tight tracking-[0.06em] text-[#b18a45]">{position}</p>
-    </article>
-  );
+function displayTime(value) {
+  if (!value) return '';
+  const [hours, minutes] = value.slice(0, 5).split(':').map(Number);
+  return `${hours % 12 || 12}:${String(minutes).padStart(2, '0')} ${hours >= 12 ? 'PM' : 'AM'}`;
 }
 
-function OrganizationGroup({ members, position, columns = 2, connected = false }) {
-  const topConnected = connected === 'top';
-
-  return (
-    <div className={`relative grid gap-1 ${columns === 1 ? 'grid-cols-1' : columns === 2 ? 'grid-cols-2' : columns === 4 ? 'grid-cols-4' : columns === 5 ? 'grid-cols-5' : 'grid-cols-3'}`}>
-      {connected && <div className={`absolute z-0 h-px bg-[#d7b57a] ${columns === 5 ? 'left-11 right-11' : 'left-12 right-12'} ${topConnected ? 'top-0' : 'top-1/2'}`} aria-hidden="true" />}
-      {members.map((member) => (
-        <div key={member.name} className={topConnected ? 'relative pt-2' : ''}>
-          {topConnected && <span className="absolute left-1/2 top-0 h-2 w-px -translate-x-1/2 bg-[#d7b57a]" aria-hidden="true" />}
-          <OrganizationProfile member={member} position={member.position || position} compact={columns === 5} />
-        </div>
-      ))}
-    </div>
-  );
+function parseDays(value) {
+  try {
+    const days = Array.isArray(value) ? value : JSON.parse(value || '[]');
+    return Array.isArray(days) ? days : [];
+  } catch {
+    return [];
+  }
 }
 
-function ParishRows() {
-  const firstRow = organizationMembers.parish.slice(0, 5);
-  const secondRow = organizationMembers.parish.slice(5, 10);
-
-  return (
-    <div className="relative z-10 mt-8 bg-white px-2 text-center">
-      <OrganizationGroup members={firstRow} position="Parish Member" columns={5} connected="top" />
-      <div className="grid h-5 grid-cols-5 gap-1" aria-hidden="true">
-        {firstRow.map((member, index) => (
-          <span key={member.name}  />
-        ))}
-      </div>
-      <div className="flex justify-center">
-        <OrganizationGroup members={secondRow} position="Parish Member" columns={4} connected="top" />
-      </div>
-    </div>
-  );
+function scheduleTimeLabel(item) {
+  const start = displayTime(item.start_time);
+  const end = displayTime(item.end_time);
+  if (start === end) return start;
+  const interval = Number(item.slot_interval_minutes);
+  return `${start}–${end}${interval > 0 ? ` every ${interval} minutes` : ''}`;
 }
 
-function FinanceCouncilMembers() {
-  const firstMembers = organizationMembers.pfc.slice(0, 4);
-  const finalMembers = organizationMembers.pfc.slice(4, 7);
-
+function MassScheduleBoard({ schedules = [] }) {
+  const massSchedules = schedules.filter((item) => item.service_type === 'Mass Intention');
   return (
-    <div className="flex flex-col items-center">
-      {firstMembers.map((member, index) => (
-        <div key={member.name} className="flex flex-col items-center">
-          <OrganizationProfile member={member} position={member.position} />
-          {index < firstMembers.length - 1 && <span className="h-4 w-px bg-[#d7b57a]" aria-hidden="true" />}
-        </div>
-      ))}
-      <span className="h-4 w-px bg-[#d7b57a]" aria-hidden="true" />
-      <OrganizationGroup members={finalMembers} position="PFC Member" columns={3} connected="top" />
-    </div>
-  );
-}
-
-function OrganizationTree() {
-  return (
-    <div className="organization-tree-viewport overflow-hidden pb-3 lg:-mt-12 lg:overflow-x-auto">
-      <div className="organization-tree-canvas mx-auto min-w-[1000px] px-4">
-        <div className="flex flex-col items-center">
-          <OrganizationProfile member={organizationMembers.priest} position={organizationMembers.priest.position} emphasis />
-          <div className="h-4 w-px bg-[#d7b57a]" aria-hidden="true" />
-          <div className="relative grid w-full grid-cols-[minmax(240px,1fr)_460px_minmax(300px,1fr)] gap-4 pt-4">
-            <div className="absolute left-[14%] right-[14%] top-0 h-px bg-[#d7b57a]" aria-hidden="true" />
-
-            <div className="relative flex w-full justify-center">
-              <div className="absolute left-1/2 -top-4 h-[68px] w-px -translate-x-1/2 bg-[#d7b57a]" aria-hidden="true" />
-              <p className="absolute -top-9 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap bg-white px-2 text-[9px] font-semibold uppercase tracking-[0.14em] text-[#b18a45]">Parish Pastoral Council</p>
-              <div className="w-fit pt-4 text-center">
-                  <div className="mx-auto flex w-fit flex-col items-center">
-                    <OrganizationProfile member={organizationMembers.ppc[0]} position={organizationMembers.ppc[0].position} />
-                    <span className="h-4 w-px bg-[#d7b57a]" aria-hidden="true" />
-                    <OrganizationProfile member={organizationMembers.ppc[1]} position={organizationMembers.ppc[1].position} />
-                  </div>
-              </div>
+    <div className="mt-4 rounded-xl border border-[#e6ddcf] bg-white p-4 shadow-sm sm:mt-8 sm:p-7">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.25em] text-[#b18a45]">Weekly liturgy</p>
+      <h2 className="mt-1 font-display text-xl text-[#273746] sm:text-2xl">Parish Mass Schedule</h2>
+      <div className="mt-4 grid grid-cols-2 gap-2 sm:mt-5 sm:grid-cols-3 lg:grid-cols-7">
+        {WEEK_DAYS.map((day) => {
+          const times = massSchedules.filter((item) => item.schedule_type === 'weekly' && parseDays(item.days_of_week).includes(day)).map(scheduleTimeLabel);
+          return (
+            <div key={day} className={`min-w-0 rounded-lg border p-2.5 sm:p-3 ${day === 'Sunday' ? 'border-[#b18a45] bg-[#d7b57a] text-[#273746]' : times.length ? 'border-[#e6ddcf] bg-[#faf8f1] text-[#273746]' : 'border-gray-200 bg-gray-100 text-gray-400'}`}>
+              <p className="text-[9px] font-bold uppercase tracking-wider">{day}</p>
+              <p className="mt-1 break-words text-xs font-bold sm:mt-2">{times.length ? times.join(' / ') : 'Closed'}</p>
             </div>
-
-            <div className="relative flex flex-col items-center">
-              <div className="absolute bottom-[104px] left-1/2 -top-4 w-px -translate-x-1/2 bg-[#d7b57a]" aria-hidden="true" />
-              <div className="relative z-10 w-full pl-[50%] pt-4">
-                <div className="relative ml-3 flex items-center gap-2">
-                  <div className="absolute right-full top-1/2 h-px w-3 bg-[#d7b57a]" aria-hidden="true" />
-                  <div className="flex flex-col items-center">
-                    <OrganizationProfile member={organizationMembers.secretary[0]} position="Secretary" />
-                    <span className="h-4 w-px bg-[#d7b57a]" aria-hidden="true" />
-                    <OrganizationProfile member={organizationMembers.secretary[1]} position="Secretary" />
-                  </div>
-                </div>
-              </div>
-              <ParishRows />
-            </div>
-
-            <div className="relative flex w-full justify-center">
-              <div className="absolute left-1/2 -top-4 h-[68px] w-px -translate-x-1/2 bg-[#d7b57a]" aria-hidden="true" />
-              <p className="absolute -top-9 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap bg-white px-2 text-[9px] font-semibold uppercase tracking-[0.14em] text-[#b18a45]">Parish Finance Council</p>
-              <div className="pt-4 text-center">
-                <div className="flex flex-col items-center gap-2">
-                  <FinanceCouncilMembers />
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+          );
+        })}
       </div>
+      {massSchedules.some((item) => item.schedule_type === 'specific_date') && (
+        <div className="mt-4 border-t border-[#eee5d6] pt-3">
+          <h3 className="text-xs font-semibold text-[#273746]">Special Mass Schedule</h3>
+          <ul className="mt-2 space-y-1 text-xs text-[#6e7274]">
+            {massSchedules.filter((item) => item.schedule_type === 'specific_date').map((item) => <li key={item.id}>{item.specific_date}: {scheduleTimeLabel(item)}</li>)}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }
@@ -202,6 +97,16 @@ export default function About() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [leadershipOpen, setLeadershipOpen] = useState(false);
   const [donationOpen, setDonationOpen] = useState(false);
+  const [publicInfo, setPublicInfo] = useState(null);
+  const [publicInfoLoading, setPublicInfoLoading] = useState(true);
+  const [publicInfoError, setPublicInfoError] = useState('');
+
+  useEffect(() => {
+    getPublicParishInfo()
+      .then((response) => setPublicInfo(response.data))
+      .catch((error) => setPublicInfoError(error.message || 'Parish information could not be loaded.'))
+      .finally(() => setPublicInfoLoading(false));
+  }, []);
 
   return (
     <div className="min-h-screen bg-[#faf8f1] text-[#4e555a]">
@@ -211,10 +116,11 @@ export default function About() {
           <div className="mt-2 sm:mt-3">
             <article className="w-full rounded-xl border border-[#e6ddcf] bg-white p-2 text-center shadow-sm sm:p-6 lg:p-10">
               <section className="mt-1 pt-1 sm:mt-6 sm:pt-4" aria-labelledby="organization-title">
-                 <OrganizationTree />
+                 <OrganizationTree members={publicInfo?.members || []} loading={publicInfoLoading} />
               </section>
             </article>
           </div>
+          {publicInfoError && <p role="alert" className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">{publicInfoError}</p>}
           <div className="mt-3 grid items-stretch gap-3 sm:mt-5 sm:gap-4 sm:grid-cols-2">
             <article className="rounded-xl border border-[#e6ddcf] bg-white p-5 text-center shadow-sm sm:min-h-[190px] sm:p-8">
               <h2 className="mt-1 font-display text-xl text-[#273746] sm:text-2xl">Mission</h2>
@@ -225,9 +131,9 @@ export default function About() {
               <p className="mx-auto mt-2 max-w-xl text-sm font-medium leading-6 text-[#6e7274] sm:mt-3 sm:text-sm sm:font-semibold sm:leading-8">We envision a united Catholic community where every person grows in faith, actively participates in parish life, and serves others with love and compassion.</p>
             </article>
           </div>
-          <div className="mt-4 rounded-xl border border-[#e6ddcf] bg-white p-4 shadow-sm sm:mt-8 sm:p-7"><p className="text-[10px] font-semibold uppercase tracking-[0.25em] text-[#b18a45]">Weekly liturgy</p><h2 className="mt-1 font-display text-xl text-[#273746] sm:text-2xl">Parish Mass Schedule</h2><div className="mt-4 grid grid-cols-2 gap-2 sm:mt-5 sm:grid-cols-3 lg:grid-cols-7">{schedule.map(([day, time]) => <div key={day} className={`min-w-0 rounded-lg border p-2.5 sm:p-3 ${day === 'Sunday' ? 'border-[#b18a45] bg-[#d7b57a] text-[#273746]' : time === 'Closed' ? 'border-gray-200 bg-gray-100 text-gray-400' : 'border-[#e6ddcf] bg-[#faf8f1] text-[#273746]'}`}><p className="text-[9px] font-bold uppercase tracking-wider">{day}</p><p className="mt-1 break-words text-xs font-bold sm:mt-2">{time}</p></div>)}</div></div>
+          <MassScheduleBoard schedules={publicInfo?.schedules || []} />
 
-          <div className="mt-3 grid items-stretch gap-3 sm:mt-5 sm:gap-4 sm:grid-cols-2"><article className="rounded-xl border border-[#e6ddcf] bg-white p-4 shadow-sm sm:min-h-[150px] sm:p-7"><p className="text-[10px] font-semibold uppercase tracking-[0.25em] text-[#b18a45]">Parish location</p><h2 className="mt-1 font-display text-xl text-[#273746]">{PARISH_LOCATION.name}</h2><p className="mt-2 text-xs leading-5 text-[#6e7274]">{PARISH_LOCATION.address}</p><a href="https://www.google.com/maps?q=Holy%20Family%20Parish%20Putiao%20Pilar%20Sorsogon" target="_blank" rel="noopener noreferrer" className="mt-3 inline-flex text-xs font-semibold text-[#a6813f]">Open in Google Maps →</a></article><article className="rounded-xl border border-[#e6ddcf] bg-white p-4 shadow-sm sm:min-h-[150px] sm:p-7"><p className="text-[10px] font-semibold uppercase tracking-[0.25em] text-[#b18a45]">Office hours</p><p className="mt-2 text-xs leading-relaxed text-[#6e7274]">Wednesday – Monday<br />8:00 AM – 5:00 PM<br /><span className="text-[#9a9c9d]">Closed Tuesdays</span></p></article></div>
+          <div className="mt-3 grid items-stretch gap-3 sm:mt-5 sm:gap-4 sm:grid-cols-2"><article className="rounded-xl border border-[#e6ddcf] bg-white p-4 shadow-sm sm:min-h-[150px] sm:p-7"><p className="text-[10px] font-semibold uppercase tracking-[0.25em] text-[#b18a45]">Parish location</p><h2 className="mt-1 font-display text-xl text-[#273746]">{PARISH_LOCATION.name}</h2><p className="mt-2 text-xs leading-5 text-[#6e7274]">{PARISH_LOCATION.address}</p><a href="https://www.google.com/maps?q=Holy%20Family%20Parish%20Putiao%20Pilar%20Sorsogon" target="_blank" rel="noopener noreferrer" className="mt-3 inline-flex text-xs font-semibold text-[#a6813f]">Open in Google Maps →</a></article><article className="rounded-xl border border-[#e6ddcf] bg-white p-4 shadow-sm sm:min-h-[150px] sm:p-7"><p className="text-[10px] font-semibold uppercase tracking-[0.25em] text-[#b18a45]">Office hours</p><p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-[#6e7274]">{publicInfo ? formatParishScheduleText(publicInfo.schedules || [], 'Office Hours') : publicInfoLoading ? 'Loading…' : 'Office hours are not currently available.'}</p></article></div>
         <div className="mt-3 grid items-stretch gap-3 sm:mt-4 sm:grid-cols-3">
           {infoCards.map(([title, detail, icon]) => (
             title === 'Parish History' || title === 'Our Leadership' || title === 'Donation' ? (

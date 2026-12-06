@@ -178,9 +178,13 @@ function notifyReservationStatusChange(PDO $db, int $reservationId, string $stat
         }
     } else {
         $message = $messages[$status];
+        if ($service === 'Marriage' && $status === 'Cancelled' && $remarks !== '') {
+            $message .= "\nReason: {$remarks}";
+        }
     }
 
     $type = in_array($status, ['Approved', 'Paid', 'Rejected'], true)
+        || ($service === 'Marriage' && in_array($status, ['Completed', 'Cancelled'], true))
         ? 'reservation_' . strtolower($status)
         : 'reservation';
     $title = "{$service} Reservation {$status}";

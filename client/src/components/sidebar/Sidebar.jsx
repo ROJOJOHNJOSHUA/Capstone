@@ -1,4 +1,5 @@
-import { NavLink } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import {
@@ -26,6 +27,14 @@ function IconChurch({ className = 'h-5 w-5' }) {
 export default function Sidebar({ isMobileOpen = false, onClose = () => {}, onRecordsClick = () => {} }) {
   const { isAdmin } = useAuth();
   const { t } = useSettings();
+  const { pathname } = useLocation();
+  const isReportsLogsActive = ['/admin/reports', '/admin/system-logs', '/admin/sms-logs'].includes(pathname);
+  const isParishManagementActive = pathname.startsWith('/admin/parish-management');
+  const [reportsLogsOpen, setReportsLogsOpen] = useState(isReportsLogsActive);
+  const [parishManagementOpen, setParishManagementOpen] = useState(isParishManagementActive);
+  useEffect(() => {
+    if (isParishManagementActive) setParishManagementOpen(true);
+  }, [isParishManagementActive]);
 
   const userPageLinks = [
     { to: '/dashboard', label: t('nav.dashboard'), Icon: IconDashboard },
@@ -42,10 +51,6 @@ export default function Sidebar({ isMobileOpen = false, onClose = () => {}, onRe
     { to: '/admin/appointments', label: t('sidebar.appointments'), Icon: IconAppointments },
     { to: '/admin/records', label: t('sidebar.records'), Icon: IconFolder },
     { to: '/admin/users', label: t('sidebar.users'), Icon: IconProfile },
-    { to: '/admin/sms-logs', label: 'SMS Logs', Icon: IconNotifications },
-    { to: '/admin/system-logs', label: 'System Logs', Icon: IconNotifications },
-    { to: '/admin/reports', label: 'Reports', Icon: IconChart },
-    { to: '/settings', label: t('nav.settings'), Icon: IconSettings },
   ];
 
   if (isAdmin) {
@@ -92,6 +97,119 @@ export default function Sidebar({ isMobileOpen = false, onClose = () => {}, onRe
                 )}
               </NavLink>
             ))}
+            <div>
+              <button
+                type="button"
+                aria-expanded={parishManagementOpen}
+                onClick={() => setParishManagementOpen((open) => !open)}
+                className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-all duration-200 ${
+                  isParishManagementActive
+                    ? 'bg-[#b18a45] text-white shadow-md shadow-[#b18a45]/20'
+                    : 'text-[#58616a] hover:bg-[#f1e7d1] hover:text-[#273746] dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white'
+                }`}
+              >
+                <span className={`flex h-9 w-9 items-center justify-center rounded-lg text-base transition-colors duration-200 ${
+                  isParishManagementActive ? 'bg-white/15 text-white' : 'bg-[#eee5d6] text-[#a6813f] group-hover:bg-[#e9dcc0] group-hover:text-[#273746]'
+                }`}>
+                  <IconChurch className="h-[18px] w-[18px]" />
+                </span>
+                <span className="leading-snug">Parish Management</span>
+                <svg className={`ml-auto h-4 w-4 transition-transform ${parishManagementOpen ? 'rotate-180' : ''}`} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+                  <path d="m5 7.5 5 5 5-5" />
+                </svg>
+              </button>
+              {parishManagementOpen && (
+                <div className="ml-12 mt-1 space-y-1">
+                  {[
+                    { to: '/admin/parish-management/closures', label: 'Holidays & Closures' },
+                    { to: '/admin/parish-management/organization', label: 'Organizational Structure' },
+                    { to: '/admin/parish-management/priest-contact', label: 'Priest Contact' },
+                  ].map(({ to, label }) => (
+                    <NavLink
+                      key={to}
+                      to={to}
+                      onClick={onClose}
+                      className={({ isActive }) => `flex items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${
+                        isActive
+                          ? 'bg-[#eee5d6] font-semibold text-[#273746] dark:bg-gray-800 dark:text-white'
+                          : 'text-[#58616a] hover:bg-[#f1e7d1] hover:text-[#273746] dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white'
+                      }`}
+                    >
+                      <span>{label}</span>
+                    </NavLink>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <button
+                type="button"
+                aria-expanded={reportsLogsOpen}
+                onClick={() => setReportsLogsOpen((open) => !open)}
+                className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-all duration-200 ${
+                  isReportsLogsActive
+                    ? 'bg-[#b18a45] text-white shadow-md shadow-[#b18a45]/20'
+                    : 'text-[#58616a] hover:bg-[#f1e7d1] hover:text-[#273746] dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white'
+                }`}
+              >
+                <span className={`flex h-9 w-9 items-center justify-center rounded-lg text-base transition-colors duration-200 ${
+                  isReportsLogsActive ? 'bg-white/15 text-white' : 'bg-[#eee5d6] text-[#a6813f] group-hover:bg-[#e9dcc0] group-hover:text-[#273746]'
+                }`}>
+                  <IconChart className="h-[18px] w-[18px]" />
+                </span>
+                <span className="leading-snug">Reports &amp; Logs</span>
+                <svg className={`ml-auto h-4 w-4 transition-transform ${reportsLogsOpen ? 'rotate-180' : ''}`} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+                  <path d="m5 7.5 5 5 5-5" />
+                </svg>
+              </button>
+              {reportsLogsOpen && (
+                <div className="ml-12 mt-1 space-y-1">
+                  {[
+                    { to: '/admin/reports', label: 'Reports' },
+                    { to: '/admin/system-logs', label: 'System Logs' },
+                    { to: '/admin/sms-logs', label: 'SMS Logs' },
+                  ].map(({ to, label }) => (
+                    <NavLink
+                      key={to}
+                      to={to}
+                      onClick={onClose}
+                      className={({ isActive }) => `block rounded-lg px-3 py-2 text-sm transition-colors ${
+                        isActive
+                          ? 'bg-[#eee5d6] font-semibold text-[#273746] dark:bg-gray-800 dark:text-white'
+                          : 'text-[#58616a] hover:bg-[#f1e7d1] hover:text-[#273746] dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </NavLink>
+                  ))}
+                </div>
+              )}
+            </div>
+            <NavLink
+              to="/settings"
+              onClick={onClose}
+              className={({ isActive }) =>
+                `group flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-200 ${
+                  isActive
+                    ? 'bg-[#b18a45] text-white shadow-md shadow-[#b18a45]/20'
+                    : 'text-[#58616a] hover:bg-[#f1e7d1] hover:text-[#273746] dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-white'
+                }`
+              }
+            >
+              {({ isActive }) => (
+                <>
+                  <span
+                    className={`flex h-9 w-9 items-center justify-center rounded-lg text-base transition-colors duration-200 ${
+                      isActive ? 'bg-white/15 text-white' : 'bg-[#eee5d6] text-[#a6813f] group-hover:bg-[#e9dcc0] group-hover:text-[#273746]'
+                    }`}
+                  >
+                    <IconSettings className="h-[18px] w-[18px]" />
+                  </span>
+                  <span className="leading-snug">{t('nav.settings')}</span>
+                  {isActive && <span className="ml-auto h-2 w-2 rounded-full bg-[#d7b57a]" aria-hidden="true" />}
+                </>
+              )}
+            </NavLink>
           </nav>
         </div>
       </aside>

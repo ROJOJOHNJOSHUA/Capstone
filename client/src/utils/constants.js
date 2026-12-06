@@ -83,20 +83,10 @@ export const SERVICE_LABELS = {
   'Private Mass': 'Private Mass',
 };
 
-/** Holy Family Parish — single venue availability for parishioner reservations */
-export const SERVICE_SCHEDULE = {
-  Baptism: 'Wednesday and Saturday only — 10:00 AM only',
-  Marriage: 'Except Tuesday and Sunday — 9:00 AM and 2:00 PM only',
-  Funeral: 'Except Tuesday and Sunday — 9:00 AM and 2:00 PM only',
-  'Private Mass': 'Monday and Wednesday-Saturday, 8:00 AM-12:00 PM or 1:00 PM-4:00 PM',
-  'Mass Intention':
-    'Monday 6:00 AM; Tuesday closed; Wednesday 6:00 AM; Thursday 6:00 AM; Friday 6:00 AM; Saturday 6:00 AM; Sunday 6:00 AM and 8:00 AM',
-};
-
 export const SERVICE_REQUIREMENTS = {
   Marriage: 'CENOMAR, Baptismal Certificate, Confirmation Certificate, Marriage Certificate of Sponsor, Pre-Cana Seminar Certificate',
   Funeral: 'Death Certificate, Burial Permit, Endorsement Form, and any cemetery/niche form required by the service choice',
-  Baptism: 'Birth Certificate, Baptismal Certificate of Sponsor, and Permit of Home Church (optional only if not a resident of Putiao, Pilar)',
+  Baptism: "Baptismal Certificate, Baptismal Certificate of Sponsor, Mother's Birth Certificate, Father's Birth Certificate, and Permit of Home Church (optional only if not a resident of Putiao, Pilar)",
   'Mass Intention': 'Payment receipt / proof of payment',
   'Private Mass': 'Valid ID and service purpose / location details',
   Appointments: 'Bring your concern or request, and a valid ID if needed',

@@ -16,6 +16,10 @@ function createReservationRecordIfMissing(PDO $db, int $reservationId): void
     }
 
     $details = trim((string) ($reservation['service_details'] ?: $reservation['requirements'] ?: ''));
+    $decodedDetails = json_decode($details, true);
+    if (is_array($decodedDetails)) {
+        $details = json_encode(stripReservationInternalDetails($decodedDetails), JSON_UNESCAPED_UNICODE);
+    }
     if ($details === '') {
         $details = $reservation['service_type'] . ' reservation';
     }

@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useNavigate } from 'react-router-dom';
 import { BadgeCheck, Search, SquarePen, X } from 'lucide-react';
 import DashboardLayout from '../../components/layout/DashboardLayout';
 import StatusBadge from '../../components/cards/StatusBadge';
 import Modal from '../../components/forms/Modal';
 import ImagePreviewModal from '../../components/forms/ImagePreviewModal';
 import { API_BASE, STATUSES } from '../../utils/constants';
-import { getReservations, updateReservation, getReservationDocuments, updateReservationDocument } from '../../services/api';
+import {
+  getReservations,
+  updateReservation,
+  getReservationDocuments,
+  updateReservationDocument,
+  verifyMarriageRequirementFile,
+} from '../../services/api';
+import { createOcrSubmissionId } from '../../utils/birthCertificateOcr';
 
 const DOCUMENT_STATUS_COLORS = {
   Pending: 'bg-gray-100 text-gray-800',
@@ -22,6 +30,22 @@ function parseServiceDetails(value) {
   } catch {
     return {};
   }
+}
+
+function parseMassReceiptValidation(remarks) {
+  try {
+    const parsed = JSON.parse(remarks || '');
+    return parsed?.validation === 'mass_intention_receipt_ocr_v1' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function getMassReceiptAmountStatus(validation) {
+  if (validation?.amount_status) return validation.amount_status;
+  return validation?.ocr_status === 'Passed' && validation.amount_cents === 10000
+    ? 'Passed'
+    : 'Requires Review';
 }
 
 const MARRIAGE_LABELS = [
@@ -250,6 +274,7 @@ async function fetchReservationDocument(documentId) {
 }
 
 export default function AdminReservations() {
+  const navigate = useNavigate();
   const [items, setItems] = useState([]);
   const [filter, setFilter] = useState('Under Review');
   const [search, setSearch] = useState('');
@@ -261,6 +286,7 @@ export default function AdminReservations() {
   const [loadingDocs, setLoadingDocs] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
+  const [revalidationProgress, setRevalidationProgress] = useState('');
   const [openActionMenu, setOpenActionMenu] = useState(null);
   const [previewDoc, setPreviewDoc] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
@@ -356,9 +382,23 @@ export default function AdminReservations() {
     setActionLoading(true);
     try {
       let decisionRemarks = remarks;
+      if (status === 'Cancelled') {
+        decisionRemarks = window.prompt('Enter the cancellation reason:') || '';
+        if (!decisionRemarks.trim()) return;
+      }
       if (status === 'Rejected' && !decisionRemarks.trim()) {
         decisionRemarks = window.prompt('Enter the rejection reason:') || '';
         if (!decisionRemarks.trim()) return;
+      }
+      if (['Marriage', 'Mass Intention'].includes(modal?.service_type)) {
+        const actionLabels = {
+          Approved: 'approve this reservation',
+          Paid: 'confirm that payment has been received',
+          Completed: 'complete this reservation',
+          Cancelled: 'cancel this reservation',
+          Rejected: 'reject this reservation',
+        };
+        if (!window.confirm(`Are you sure you want to ${actionLabels[status]}?`)) return;
       }
       await updateReservation({ id: modal.id, status, remarks: decisionRemarks });
       setModal(null);
@@ -372,13 +412,26 @@ export default function AdminReservations() {
   };
 
   const handleQuickStatus = async (reservation, status) => {
-    if (status === 'Cancelled' && !window.confirm(`Cancel this ${reservation.service_type} reservation for ${reservation.fullname}?`)) {
+    let decisionRemarks = '';
+    if (status === 'Cancelled') {
+      if (['Marriage', 'Mass Intention'].includes(reservation.service_type)) {
+        decisionRemarks = window.prompt('Enter the cancellation reason:') || '';
+        if (!decisionRemarks.trim()) return;
+      }
+    }
+    const marriageConfirmation = status === 'Paid'
+      ? 'Confirm that payment has been received?'
+      : status === 'Completed'
+        ? 'Mark this reservation as completed?'
+        : `Cancel this ${reservation.service_type} reservation for ${reservation.fullname}?`;
+    const needsConfirmation = ['Marriage', 'Mass Intention'].includes(reservation.service_type) || status === 'Cancelled';
+    if (needsConfirmation && !window.confirm(marriageConfirmation)) {
       return;
     }
 
     setActionLoading(true);
     try {
-      await updateReservation({ id: reservation.id, status });
+      await updateReservation({ id: reservation.id, status, remarks: decisionRemarks });
       load(true);
     } catch (err) {
       alert(err.message || 'Failed to update reservation');
@@ -395,7 +448,7 @@ export default function AdminReservations() {
 
     const rect = event.currentTarget.getBoundingClientRect();
     const menuWidth = 208;
-    const menuHeight = reservation.service_type === 'Mass Intention' ? 56 : 104;
+    const menuHeight = 104;
     const top = rect.bottom + menuHeight + 8 <= window.innerHeight
       ? rect.bottom + 8
       : Math.max(8, rect.top - menuHeight - 8);
@@ -412,6 +465,81 @@ export default function AdminReservations() {
       }
     } catch (err) {
       alert(err.message || 'Failed to update document');
+    }
+  };
+
+  const handleMarriageRevalidation = async () => {
+    if (!modal || modal.service_type !== 'Marriage') return;
+    if (!window.confirm('Re-run server-side OCR validation for the saved Marriage documents? Booking approval will follow the configured parish policy; OCR approval does not mean official authenticity is verified.')) {
+      return;
+    }
+
+    const stageId = createOcrSubmissionId();
+    const serviceDetails = typeof modal.service_details === 'string'
+      ? parseServiceDetails(modal.service_details)
+      : (modal.service_details || {});
+    const brideName = {
+      firstName: serviceDetails.bride_first_name || '',
+      middleName: serviceDetails.bride_middle_name || '',
+      lastName: serviceDetails.bride_last_name || '',
+      suffix: serviceDetails.bride_suffix || '',
+      dateOfBirth: serviceDetails.bride_birthdate || '',
+    };
+    const groomName = {
+      firstName: serviceDetails.groom_first_name || '',
+      middleName: serviceDetails.groom_middle_name || '',
+      lastName: serviceDetails.groom_last_name || '',
+      suffix: serviceDetails.groom_suffix || '',
+      dateOfBirth: serviceDetails.groom_birthdate || '',
+    };
+    const requiredTypes = documentSummary?.required_types || [];
+    const requirementDocuments = documents.filter((doc) => requiredTypes.includes(doc.document_type));
+    if (
+      !documentSummary?.automatic_revalidation_supported
+      || requiredTypes.length === 0
+      || requirementDocuments.length !== requiredTypes.length
+      || documentSummary.missing > 0
+    ) {
+      alert('All required Marriage documents must be present before revalidation.');
+      return;
+    }
+
+    setActionLoading(true);
+    try {
+      for (let index = 0; index < requirementDocuments.length; index += 1) {
+        const doc = requirementDocuments[index];
+        setRevalidationProgress(`Validating document ${index + 1} of ${requirementDocuments.length}...`);
+        const { blob, contentType } = await fetchReservationDocument(doc.id);
+        const file = new File([blob], doc.original_filename || `${doc.document_type}.upload`, {
+          type: doc.mime_type || contentType,
+        });
+        await verifyMarriageRequirementFile(file, {
+          documentType: doc.document_type,
+          brideName,
+          groomName,
+          validationStageId: stageId,
+          validationReservationId: modal.id,
+          validationReservationDocumentId: doc.id,
+        });
+      }
+
+      const response = await updateReservation({
+        id: modal.id,
+        action: 'revalidate_marriage',
+        validation_stage_id: stageId,
+      });
+      const result = response.data?.data || response.data || {};
+      await loadDocuments(modal.id);
+      load(true);
+      setModal((current) => current && current.id === modal.id
+        ? { ...current, status: result.status || current.status, remarks: result.validation_reason || current.remarks }
+        : current);
+      alert(result.validation_reason || response.data?.message || 'Revalidation completed.');
+    } catch (err) {
+      alert(err.message || 'Marriage document revalidation failed.');
+    } finally {
+      setRevalidationProgress('');
+      setActionLoading(false);
     }
   };
 
@@ -473,9 +601,14 @@ export default function AdminReservations() {
   };
 
   const funeralRequirementsWaived = modal && modal.service_type === 'Funeral' && Boolean(parseServiceDetails(modal.service_details).requirements_to_be_followed);
-  const canApproveReservation = !modal || !documentSummary || documentSummary.complete || funeralRequirementsWaived;
+  const canApproveReservation = !modal || (
+    modal.service_type !== 'Private Mass'
+    && (modal.service_type === 'Funeral' || !documentSummary || documentSummary.complete || funeralRequirementsWaived)
+  );
 
-  const canConfirmPayment = modal && modal.service_type !== 'Mass Intention' && ['Approved', 'Paid'].includes(modal.status);
+  const canConfirmPayment = modal
+    && modal.service_type !== 'Mass Intention'
+    && ['Approved', 'Paid'].includes(modal.status);
 
   return (
     <DashboardLayout>
@@ -581,7 +714,7 @@ export default function AdminReservations() {
                       <StatusBadge status={r.status === 'Pending' ? 'Under Review' : r.status} />
                     </td>
                     <td className="px-5 py-4">
-                      <div className="flex justify-end">
+                      <div className="flex flex-wrap items-center justify-end gap-2">
                         {['Pending', 'Under Review'].includes(r.status) && (
                           <button
                             type="button"
@@ -591,7 +724,18 @@ export default function AdminReservations() {
                             Review
                           </button>
                         )}
-                        {r.status === 'Approved' && r.service_type !== 'Mass Intention' && (
+                        {['Marriage', 'Funeral', 'Baptism', 'Private Mass', 'Mass Intention'].includes(r.service_type)
+                          && !['Pending', 'Under Review'].includes(r.status)
+                          && !(['Marriage', 'Mass Intention'].includes(r.service_type) && ['Completed', 'Cancelled'].includes(r.status)) && (
+                            <button
+                              type="button"
+                              className="rounded-lg border border-[#0f2337] px-3 py-1.5 text-xs font-semibold text-[#0f2337] transition hover:bg-[#0f2337] hover:text-white"
+                              onClick={() => openModal(r)}
+                            >
+                              View Details
+                            </button>
+                        )}
+                        {(r.status === 'Approved' || (r.status === 'Paid' && ['Marriage', 'Mass Intention'].includes(r.service_type))) && (
                           <button
                             ref={openActionMenu?.reservation.id === r.id ? actionTriggerRef : null}
                             type="button"
@@ -607,11 +751,67 @@ export default function AdminReservations() {
                             <SquarePen className="h-4 w-4" aria-hidden="true" />
                           </button>
                         )}
-                        {(r.service_type === 'Mass Intention' && r.status === 'Approved') || (r.service_type !== 'Mass Intention' && r.status === 'Paid') ? (
+                        {r.service_type === 'Marriage' && ['Completed', 'Cancelled'].includes(r.status) && (
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              className="rounded-lg border border-[#0f2337] px-3 py-1.5 text-xs font-semibold text-[#0f2337] transition hover:bg-[#0f2337] hover:text-white"
+                              onClick={() => openModal(r)}
+                            >
+                              View Details
+                            </button>
+                            {r.status === 'Completed' ? (
+                              <button
+                                type="button"
+                                className="rounded-lg border border-emerald-200 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-600 hover:text-white"
+                                onClick={() => navigate('/admin/records')}
+                              >
+                                View Records
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="rounded-lg border border-amber-200 px-3 py-1.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100"
+                                onClick={() => openModal(r)}
+                              >
+                                View Cancellation Reason
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {r.service_type === 'Mass Intention' && ['Completed', 'Cancelled'].includes(r.status) ? (
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              className="rounded-lg border border-[#0f2337] px-3 py-1.5 text-xs font-semibold text-[#0f2337] transition hover:bg-[#0f2337] hover:text-white"
+                              onClick={() => openModal(r)}
+                            >
+                              View Details
+                            </button>
+                            {r.status === 'Completed' && (
+                              <button
+                                type="button"
+                                className="rounded-lg border border-emerald-200 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-600 hover:text-white"
+                                onClick={() => navigate('/admin/records')}
+                              >
+                                View Records
+                              </button>
+                            )}
+                            {r.status === 'Cancelled' && (
+                              <button
+                                type="button"
+                                className="rounded-lg border border-amber-200 px-3 py-1.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100"
+                                onClick={() => openModal(r)}
+                              >
+                                View Cancellation Reason
+                              </button>
+                            )}
+                          </div>
+                        ) : (r.status === 'Paid' && r.service_type !== 'Marriage' && r.service_type !== 'Mass Intention') ? (
                           <button
                             type="button"
                             className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-600 hover:text-white"
-                            onClick={() => updateReservation({ id: r.id, status: 'Completed' }).then(load)}
+                            onClick={() => handleQuickStatus(r, 'Completed')}
                           >
                             Complete
                           </button>
@@ -639,7 +839,12 @@ export default function AdminReservations() {
         </div>
       )}
 
-      <Modal isOpen={!!modal} onClose={closeModal} title="Review Reservation" size="xl">
+      <Modal
+        isOpen={!!modal}
+        onClose={closeModal}
+        title={modal && !['Pending', 'Under Review'].includes(modal.status) ? 'Reservation Details' : 'Review Reservation'}
+        size="xl"
+      >
         {modal && (
           <div className="space-y-5">
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:p-5">
@@ -822,17 +1027,30 @@ export default function AdminReservations() {
                   <div className="mb-4">
                     <div className="mb-1 flex items-center justify-between text-sm text-slate-600">
                       <span>Document Progress</span>
-                      <span>{documentSummary.verified}/{documentSummary.total_required} Verified</span>
+                      <span>{modal.service_type === 'Baptism'
+                        ? `${documentSummary.uploaded}/${documentSummary.total_required} Uploaded`
+                        : `${documentSummary.verified}/${documentSummary.total_required} Verified`}</span>
                     </div>
                     <div className="h-2.5 w-full rounded-full bg-slate-200">
                       <div
                         className="h-2.5 rounded-full bg-emerald-500 transition-all"
-                        style={{ width: `${(documentSummary.verified / Math.max(documentSummary.total_required, 1)) * 100}%` }}
+                        style={{
+                          width: `${(
+                            (modal.service_type === 'Baptism' ? documentSummary.uploaded : documentSummary.verified)
+                            / Math.max(documentSummary.total_required, 1)
+                          ) * 100}%`,
+                        }}
                       />
                     </div>
                     <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-600">
-                      <span className="text-emerald-600">Verified: {documentSummary.verified}</span>
-                      <span className="text-slate-500">Pending: {documentSummary.pending}</span>
+                      {modal.service_type === 'Baptism' ? (
+                        <span className="text-emerald-600">Uploaded: {documentSummary.uploaded}</span>
+                      ) : (
+                        <>
+                          <span className="text-emerald-600">Verified: {documentSummary.verified}</span>
+                          <span className="text-slate-500">Pending: {documentSummary.pending}</span>
+                        </>
+                      )}
                       <span className="text-red-600">Rejected: {documentSummary.rejected}</span>
                       {documentSummary.missing > 0 && <span className="text-amber-600">Missing: {documentSummary.missing}</span>}
                     </div>
@@ -842,24 +1060,69 @@ export default function AdminReservations() {
                     <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
                       {documents.map((doc) => (
                         <div key={doc.id} className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                          {(() => {
+                            const receiptValidation = modal.service_type === 'Mass Intention'
+                              && doc.document_type === 'payment_receipt'
+                              ? parseMassReceiptValidation(doc.remarks)
+                              : null;
+                            return receiptValidation ? (
+                              <div className="mb-2 space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-2 text-[11px] text-amber-950">
+                                <p><strong>Receipt Validation:</strong> {receiptValidation.receipt_status || 'Requires Review'}</p>
+                                <p><strong>Amount Validation:</strong> {getMassReceiptAmountStatus(receiptValidation)}</p>
+                                <p><strong>Amount:</strong> {receiptValidation.amount_cents == null ? 'Not readable' : `PHP ${(receiptValidation.amount_cents / 100).toFixed(2)}`}</p>
+                                <p><strong>Official Authenticity:</strong> Not verified by OCR.</p>
+                                <p><strong>Payment Settlement:</strong> {receiptValidation.funds_received_verified ? 'Verified' : 'Not verified; confirm actual payment before marking Paid.'}</p>
+                              </div>
+                            ) : null;
+                          })()}
                           <div className="mb-2 flex items-start justify-between gap-3">
                             <div className="min-w-0 flex-1">
                               <p className="truncate font-medium text-slate-800">{doc.document_name}</p>
                               <p className="text-xs text-slate-500">{doc.original_filename}</p>
                               <p className="mt-1 text-[11px] text-slate-400">{new Date(doc.uploaded_at).toLocaleDateString()}</p>
                             </div>
-                            <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${DOCUMENT_STATUS_COLORS[doc.status]}`}>
-                              {doc.status}
+                            <span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${
+                              modal.service_type === 'Baptism' && doc.status === 'Pending'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : DOCUMENT_STATUS_COLORS[doc.status]
+                            }`}>
+                              {modal.service_type === 'Marriage' && doc.status === 'Verified'
+                                ? 'Automated OCR Passed'
+                                : modal.service_type === 'Baptism' && doc.status === 'Pending'
+                                  ? 'Uploaded'
+                                : doc.status}
                             </span>
                           </div>
 
-                          {doc.remarks && <p className="mb-2 text-xs italic text-slate-600">"{doc.remarks}"</p>}
+                          {doc.remarks && !(modal.service_type === 'Mass Intention'
+                            && doc.document_type === 'payment_receipt'
+                            && parseMassReceiptValidation(doc.remarks)) && (
+                            <p className="mb-2 text-xs italic text-slate-600">"{doc.remarks}"</p>
+                          )}
+                          {modal.service_type === 'Marriage' && (
+                            <div className="mb-2 space-y-1 text-[11px] text-slate-600">
+                              <p>
+                                OCR Validation:{' '}
+                                <span className="font-semibold">
+                                  {doc.status === 'Verified' ? 'Passed' : doc.status === 'Rejected' ? 'Failed' : 'Requires Review'}
+                                </span>
+                              </p>
+                              <p>
+                                Official Authenticity:{' '}
+                                <span className="font-semibold">
+                                  {doc.remarks?.toLowerCase().includes('official authenticity verification passed')
+                                    ? 'Verified'
+                                    : 'Not Verified'}
+                                </span>
+                              </p>
+                            </div>
+                          )}
 
                           <div className="flex flex-wrap gap-2">
                             <button type="button" className="text-xs font-medium text-[#0f2337] underline" onClick={() => handlePreview(doc)}>
                               {isImageMime(doc.mime_type) ? 'Preview' : 'Download'}
                             </button>
-                            {doc.status === 'Pending' && (
+                            {!['Marriage', 'Baptism', 'Mass Intention'].includes(modal.service_type) && doc.status === 'Pending' && ['Pending', 'Under Review'].includes(modal.status) && (
                               <>
                                 <button type="button" className="text-xs font-medium text-emerald-600 underline" onClick={() => handleDocumentAction(doc.id, 'Verified')}>
                                   Verify
@@ -878,7 +1141,7 @@ export default function AdminReservations() {
                                 </button>
                               </>
                             )}
-                            {doc.status === 'Rejected' && (
+                            {!['Marriage', 'Baptism', 'Mass Intention'].includes(modal.service_type) && doc.status === 'Rejected' && ['Pending', 'Under Review'].includes(modal.status) && (
                               <button type="button" className="text-xs font-medium text-emerald-600 underline" onClick={() => handleDocumentAction(doc.id, 'Verified')}>
                                 Re-verify
                               </button>
@@ -896,10 +1159,36 @@ export default function AdminReservations() {
               )}
             </div>
 
-            {documentSummary && !documentSummary.complete && !funeralRequirementsWaived && ['Pending', 'Under Review'].includes(modal.status) && (
+            {documentSummary && !documentSummary.complete && !funeralRequirementsWaived && modal.service_type !== 'Funeral' && !['Marriage', 'Mass Intention'].includes(modal.service_type) && ['Pending', 'Under Review'].includes(modal.status) && (
               <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
                 ⚠️ Reservation cannot be approved until all required documents are verified.
               </div>
+            )}
+            {modal.service_type === 'Marriage' && ['Pending', 'Under Review'].includes(modal.status) && (
+              <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                <p>Automated OCR and identity checks are separate from official authenticity verification. {modal.remarks || 'Exceptional parish review is required before a decision.'}</p>
+                <button
+                  type="button"
+                  className="rounded-lg border border-blue-800 px-3 py-2 text-xs font-semibold text-blue-900 hover:bg-blue-100 disabled:opacity-50"
+                  onClick={handleMarriageRevalidation}
+                  disabled={
+                    actionLoading
+                    || loadingDocs
+                    || !documentSummary?.automatic_revalidation_supported
+                    || (documentSummary?.missing ?? 1) > 0
+                  }
+                >
+                  {actionLoading ? (revalidationProgress || 'Revalidating...') : 'Revalidate Marriage Documents'}
+                </button>
+                {!documentSummary?.automatic_revalidation_supported && (
+                  <p className="text-xs text-blue-800">This reservation uses an earlier Marriage requirements version and needs exceptional parish review.</p>
+                )}
+              </div>
+            )}
+            {modal.service_type === 'Mass Intention' && ['Pending', 'Under Review'].includes(modal.status) && (
+              <p className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+                {modal.remarks || 'This request is awaiting parish review because the automatic booking policy did not approve it.'} OCR results do not confirm that payment was received.
+              </p>
             )}
 
             {funeralRequirementsWaived && ['Pending', 'Under Review'].includes(modal.status) && (
@@ -909,43 +1198,77 @@ export default function AdminReservations() {
             )}
 
             <div>
-              <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-600">Reservation Remarks</label>
-              <textarea
-                className="input-field min-h-[100px]"
-                placeholder="Remarks (optional)"
-                value={remarks}
-                onChange={(e) => setRemarks(e.target.value)}
-              />
+              <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-600">
+                {modal.status === 'Cancelled' ? 'Cancellation Reason' : 'Reservation Remarks'}
+              </label>
+              {['Pending', 'Under Review'].includes(modal.status) ? (
+                <textarea
+                  className="input-field min-h-[100px]"
+                  placeholder="Remarks (optional)"
+                  value={remarks}
+                  onChange={(e) => setRemarks(e.target.value)}
+                />
+              ) : (
+                <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+                  {modal.remarks || (modal.status === 'Cancelled' ? 'No cancellation reason recorded.' : 'No remarks.')}
+                </p>
+              )}
             </div>
 
-            <div className="flex gap-2 pt-2">
-              <button
-                type="button"
-                className="btn-primary flex-1"
-                onClick={() => handleAction('Approved')}
-                disabled={actionLoading || loadingDocs || !canApproveReservation}
-              >
-                {actionLoading ? 'Processing...' : 'Approve'}
-              </button>
-              {canConfirmPayment && (
+            {['Pending', 'Under Review'].includes(modal.status) && !['Marriage', 'Mass Intention'].includes(modal.service_type) && (
+              <div className="flex gap-2 pt-2">
+                {!['Funeral', 'Baptism', 'Private Mass'].includes(modal.service_type) && (
+                  <button
+                    type="button"
+                    className="btn-primary flex-1"
+                    onClick={() => handleAction('Approved')}
+                    disabled={actionLoading || loadingDocs || !canApproveReservation}
+                  >
+                    {actionLoading ? 'Processing...' : 'Approve'}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="btn-primary flex-1"
-                  onClick={() => handleAction('Paid')}
+                  className="rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-red-700"
+                  onClick={() => handleAction('Rejected')}
                   disabled={actionLoading}
                 >
+                  {actionLoading ? 'Processing...' : 'Reject'}
+                </button>
+              </div>
+            )}
+            {modal.service_type === 'Mass Intention' && modal.status === 'Approved' && (
+              <div className="flex gap-2 pt-2">
+                <button type="button" className="btn-primary flex-1" onClick={() => handleAction('Completed')} disabled={actionLoading}>
+                  {actionLoading ? 'Processing...' : 'Complete Reservation'}
+                </button>
+                <button type="button" className="rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white" onClick={() => handleAction('Cancelled')} disabled={actionLoading}>
+                  Cancel Reservation
+                </button>
+              </div>
+            )}
+            {modal.service_type !== 'Mass Intention' && modal.status === 'Approved' && canConfirmPayment && (
+              <div className="flex gap-2 pt-2">
+                <button type="button" className="btn-primary flex-1" onClick={() => handleAction('Paid')} disabled={actionLoading}>
                   {actionLoading ? 'Processing...' : 'Mark as Paid'}
                 </button>
-              )}
-              <button
-                type="button"
-                className="rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-red-700"
-                onClick={() => handleAction('Rejected')}
-                disabled={actionLoading}
-              >
-                {actionLoading ? 'Processing...' : 'Reject'}
-              </button>
-            </div>
+                {['Marriage', 'Mass Intention'].includes(modal.service_type) && (
+                  <button type="button" className="rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white" onClick={() => handleAction('Cancelled')} disabled={actionLoading}>
+                    Cancel Reservation
+                  </button>
+                )}
+              </div>
+            )}
+            {modal.status === 'Paid' && ['Marriage', 'Mass Intention'].includes(modal.service_type) && (
+              <div className="flex gap-2 pt-2">
+                <button type="button" className="btn-primary flex-1" onClick={() => handleAction('Completed')} disabled={actionLoading}>
+                  {actionLoading ? 'Processing...' : 'Complete Reservation'}
+                </button>
+                <button type="button" className="rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white" onClick={() => handleAction('Cancelled')} disabled={actionLoading}>
+                  Cancel Reservation
+                </button>
+              </div>
+            )}
           </div>
         )}
       </Modal>
@@ -966,7 +1289,25 @@ export default function AdminReservations() {
           className="fixed z-[1000] w-52 rounded-xl border border-[#e7dfd2] bg-[#fffdf8] p-1.5 text-left shadow-[0_14px_32px_rgba(39,55,70,0.18)] ring-1 ring-black/5"
           style={openActionMenu.position}
         >
-          {openActionMenu.reservation.service_type !== 'Mass Intention' && (
+          {openActionMenu.reservation.service_type === 'Mass Intention'
+            && ['Approved', 'Paid'].includes(openActionMenu.reservation.status) && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={actionLoading}
+                onClick={() => {
+                  const reservation = openActionMenu.reservation;
+                  setOpenActionMenu(null);
+                  handleQuickStatus(reservation, 'Completed');
+                }}
+                className="flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-[#477c58] transition hover:bg-[#e8f2eb] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5e9b70]/40 disabled:opacity-50"
+              >
+                <BadgeCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Complete reservation</span>
+              </button>
+          )}
+          {openActionMenu.reservation.service_type !== 'Mass Intention'
+            && (openActionMenu.reservation.service_type !== 'Funeral' || ['Approved', 'Paid'].includes(openActionMenu.reservation.status)) && (
             <button
               type="button"
               role="menuitem"
@@ -974,16 +1315,19 @@ export default function AdminReservations() {
               onClick={() => {
                 const reservation = openActionMenu.reservation;
                 setOpenActionMenu(null);
-                handleQuickStatus(reservation, 'Paid');
+                handleQuickStatus(reservation, reservation.status === 'Paid' ? 'Completed' : 'Paid');
               }}
               className="flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-[#477c58] transition hover:bg-[#e8f2eb] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5e9b70]/40 disabled:opacity-50"
             >
               <BadgeCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Mark as Paid</span>
+              <span>{openActionMenu.reservation.status === 'Paid' ? 'Complete reservation' : 'Mark as Paid'}</span>
             </button>
           )}
-          {openActionMenu.reservation.service_type !== 'Mass Intention' && <div className="my-1 border-t border-[#eee7db]" />}
-          {openActionMenu.reservation.service_type !== 'Mass Intention' && (
+          {(openActionMenu.reservation.service_type === 'Mass Intention'
+            || (openActionMenu.reservation.service_type !== 'Mass Intention'
+              && (openActionMenu.reservation.service_type !== 'Funeral' || ['Approved', 'Paid'].includes(openActionMenu.reservation.status)))) && <div className="my-1 border-t border-[#eee7db]" />}
+          {(openActionMenu.reservation.service_type !== 'Mass Intention'
+            || ['Approved', 'Paid'].includes(openActionMenu.reservation.status)) && (
             <button
               type="button"
               role="menuitem"
