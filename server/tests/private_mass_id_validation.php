@@ -33,6 +33,18 @@ function privateMassIdTestStructuredAnalysis(array $overrides = []): array
     ];
 }
 
+function privateMassIdTestLayoutAnalysis(array $contents): array
+{
+    return [
+        'pages' => [[
+            'lines' => array_map(
+                static fn(string $content): array => ['content' => $content, 'confidence' => 0.99],
+                $contents
+            ),
+        ]],
+    ];
+}
+
 $tests = [
     'full structured name matches' => static function (): void {
         $result = privateMassIdValidateAnalysis(
@@ -60,9 +72,16 @@ $tests = [
     'different name fails' => static function (): void {
         $result = privateMassIdValidateAnalysis(
             privateMassIdTestStructuredAnalysis(['FirstName' => privateMassIdTestField('Janet')]),
-            'Jane Marie Doe'
+            'Jane Marie Doe',
+            'prebuilt-idDocument'
         );
-        privateMassIdTestAssert($result['status'] === 'FAILED', 'A different first name must fail.');
+        privateMassIdTestAssert(
+            $result['status'] === 'FAILED'
+                && $result['diagnostics']['name_comparison']['given_name_match'] === false
+                && $result['diagnostics']['name_comparison']['surname_match'] === true
+                && privateMassIdShouldUseLayoutFallback($result),
+            'A different first name must fail and diagnostics should identify which name parts matched.'
+        );
     },
     'confident structured mismatch cannot be overridden by another OCR line' => static function (): void {
         $analysis = privateMassIdTestStructuredAnalysis([
@@ -84,7 +103,7 @@ $tests = [
                     'FullName' => privateMassIdTestField('Jane Doe Marie'),
                 ],
             ]],
-        ], 'Jane Marie Doe');
+        ], 'Jane Marie Doe', 'prebuilt-idDocument');
         privateMassIdTestAssert($result['status'] === 'FAILED', 'Matching tokens in an unrelated order must not pass.');
     },
     'conflicting middle name fails verification' => static function (): void {
@@ -183,6 +202,140 @@ $tests = [
             'Clearly labeled, high-confidence given, middle, and last names should match.'
         );
     },
+    'Filipino labels and separate name lines match' => static function (): void {
+        $result = privateMassIdValidateAnalysis(privateMassIdTestLayoutAnalysis([
+            'Mga Pangalan',
+            'Juan Carlos',
+            'Gitnang Pangalan',
+            'Manuel',
+            'Apelyido',
+            'Dela Cruz',
+            'Hulapi',
+            'Jr.',
+        ]), 'Juan Carlos Manuel Dela Cruz Jr.', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            $result['status'] === 'PASS',
+            'Filipino labels, multi-line values, compound surnames, and suffixes should match.'
+        );
+        privateMassIdTestAssert(
+            in_array('Mga Pangalan', $result['diagnostics']['labels_detected'], true)
+                && in_array('Gitnang Pangalan', $result['diagnostics']['labels_detected'], true)
+                && in_array('Hulapi', $result['diagnostics']['labels_detected'], true),
+            'Diagnostics should report recognized Filipino labels without exposing names.'
+        );
+    },
+    'bilingual inline labels and suffix match' => static function (): void {
+        $result = privateMassIdValidateAnalysis(privateMassIdTestLayoutAnalysis([
+            'Mga Pangalan / Given Names: Maria Angela',
+            'Gitnang Pangalan / Middle Name: Soledad',
+            'Apelyido / Family Name: De La Cruz',
+            'Buong Pangalan / Full Name: Maria Angela Soledad De La Cruz',
+            'Name Suffix / Hulapi: III',
+        ]), 'Maria Angela Soledad De La Cruz III', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            $result['status'] === 'PASS',
+            'Composite Filipino-English labels and a separate suffix should be extracted correctly.'
+        );
+        privateMassIdTestAssert(
+            in_array('Buong Pangalan', $result['diagnostics']['labels_detected'], true)
+                && in_array('Full Name', $result['diagnostics']['labels_detected'], true),
+            'Both detected full-name labels should be available in diagnostics.'
+        );
+    },
+    'bilingual Azure key-value fields match without neighboring-text guesses' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'keyValuePairs' => [
+                [
+                    'key' => ['content' => 'Mga Pangalan / Given Names'],
+                    'value' => ['content' => 'Ana Maria', 'confidence' => 0.99],
+                    'confidence' => 0.99,
+                ],
+                [
+                    'key' => ['content' => 'Gitnang Pangalan / Middle Name'],
+                    'value' => ['content' => 'S.'],
+                    'confidence' => 0.98,
+                ],
+                [
+                    'key' => ['content' => 'Apelyido / Family Name'],
+                    'value' => ['content' => 'Dela Cruz'],
+                    'confidence' => 0.99,
+                ],
+                [
+                    'key' => ['content' => 'Name Suffix / Hulapi'],
+                    'value' => ['content' => 'III'],
+                    'confidence' => 0.99,
+                ],
+            ],
+            'pages' => [[
+                'lines' => [
+                    ['content' => 'Mga Pangalan', 'confidence' => 0.99],
+                    ['content' => 'Gitnang Pangalan', 'confidence' => 0.99],
+                    ['content' => 'Apelyido', 'confidence' => 0.99],
+                    ['content' => 'Hulapi', 'confidence' => 0.99],
+                ],
+            ]],
+        ], 'Ana Maria Soledad Dela Cruz III', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            $result['status'] === 'PASS'
+                && in_array('Mga Pangalan', $result['diagnostics']['labels_detected'], true)
+                && in_array('Given Names', $result['diagnostics']['labels_detected'], true),
+            'Bilingual key-value labels and a middle initial should verify without reading unrelated text.'
+        );
+    },
+    'reliable Filipino-label mismatch fails name matching' => static function (): void {
+        $result = privateMassIdValidateAnalysis(privateMassIdTestLayoutAnalysis([
+            'Mga Pangalan: Juan Miguel',
+            'Gitnang Pangalan: Manuel',
+            'Apelyido: Dela Cruz',
+        ]), 'Juan Carlos Manuel Dela Cruz', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            $result['status'] === 'FAILED',
+            'A reliable name mismatch must fail even when the ID uses Filipino labels.'
+        );
+    },
+    'labeled Filipino fallback can resolve a structured primary mismatch' => static function (): void {
+        $primary = privateMassIdValidateAnalysis(
+            privateMassIdTestStructuredAnalysis([
+                'FirstName' => privateMassIdTestField('Janet'),
+                'FullName' => privateMassIdTestField('Janet Marie Doe'),
+            ]),
+            'Jane Marie Doe',
+            'prebuilt-idDocument'
+        );
+        $fallback = privateMassIdValidateAnalysis(privateMassIdTestLayoutAnalysis([
+            'Mga Pangalan: Jane',
+            'Gitnang Pangalan: Marie',
+            'Apelyido: Doe',
+        ]), 'Jane Marie Doe', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            $primary['status'] === 'FAILED'
+                && privateMassIdShouldUseLayoutFallback($primary)
+                && $fallback['status'] === 'PASS'
+                && privateMassIdHasLabeledNameEvidence($fallback),
+            'A complete exact name from labeled Filipino layout fields should resolve primary-model misstructuring.'
+        );
+    },
+    'layout fallback cannot pass using unlabeled OCR text' => static function (): void {
+        $fallback = privateMassIdValidateAnalysis(privateMassIdTestLayoutAnalysis([
+            'Jane Marie Doe',
+        ]), 'Jane Marie Doe', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            !privateMassIdHasLabeledNameEvidence($fallback),
+            'Fallback verification requires explicitly labeled name evidence.'
+        );
+    },
+    'unrelated adjacent fields are not treated as name values' => static function (): void {
+        $result = privateMassIdValidateAnalysis(privateMassIdTestLayoutAnalysis([
+            'Mga Pangalan',
+            'Date of Birth: 1990-01-01',
+            'Apelyido',
+            'Doe',
+        ]), 'Jane Doe', 'prebuilt-layout');
+        privateMassIdTestAssert(
+            $result['status'] === 'REUPLOAD REQUIRED',
+            'A neighboring date or unrelated field must not be used as an extracted name.'
+        );
+    },
     'uncertain labeled ID field requires reupload' => static function (): void {
         $analysis = [
             'pages' => [[
@@ -269,6 +422,25 @@ $tests = [
         ], 'Juan Carlos Dela Cruz');
         privateMassIdTestAssert($result['status'] === 'PASS', 'Surname-first formatting must preserve compound surnames.');
     },
+    'De Leon compound surname matches in both orders' => static function (): void {
+        $forward = privateMassIdValidateAnalysis([
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Maria Lourdes'),
+                    'LastName' => privateMassIdTestField('De Leon'),
+                ],
+            ]],
+        ], 'Maria Lourdes De Leon');
+        $reversed = privateMassIdValidateAnalysis([
+            'documents' => [[
+                'fields' => ['FullName' => privateMassIdTestField('De Leon, Maria Lourdes')],
+            ]],
+        ], 'Maria Lourdes De Leon');
+        privateMassIdTestAssert(
+            $forward['status'] === 'PASS' && $reversed['status'] === 'PASS',
+            'The De Leon compound surname should match in given-first and surname-first forms.'
+        );
+    },
     'different second given name fails despite matching first and surname' => static function (): void {
         $result = privateMassIdValidateAnalysis([
             'documents' => [[
@@ -290,11 +462,11 @@ $tests = [
                     'FullName' => privateMassIdTestField('Janet Marie Doe'),
                 ],
             ]],
-        ], 'Jane Marie Doe');
+        ], 'Jane Marie Doe', 'prebuilt-idDocument');
         privateMassIdTestAssert(
             $result['status'] === 'REUPLOAD REQUIRED'
-                && !privateMassIdShouldUseLayoutFallback($result),
-            'Contradictory OCR name fields must never pass or be overridden by fallback OCR.'
+                && privateMassIdShouldUseLayoutFallback($result),
+            'Contradictory primary-model name fields should be checked using labeled layout evidence.'
         );
     },
     'conflicting structured and labeled fields require reupload' => static function (): void {
@@ -311,9 +483,10 @@ $tests = [
                     ['content' => 'Last Name: Doe', 'confidence' => 0.99],
                 ],
             ]],
-        ], 'Jane Doe');
+        ], 'Jane Doe', 'prebuilt-idDocument');
         privateMassIdTestAssert(
-            $result['status'] === 'REUPLOAD REQUIRED',
+            $result['status'] === 'REUPLOAD REQUIRED'
+                && privateMassIdShouldUseLayoutFallback($result),
             'Conflicting structured and labeled OCR evidence must not be silently ignored.'
         );
     },
@@ -326,7 +499,7 @@ $tests = [
                     ['content' => 'Last Name: Doe', 'confidence' => 0.99],
                 ],
             ]],
-        ], 'Jane Doe');
+        ], 'Jane Doe', 'prebuilt-layout');
         privateMassIdTestAssert(
             $result['status'] === 'REUPLOAD REQUIRED'
                 && $result['diagnostics']['reason'] === 'conflicting_name_fields'
@@ -339,7 +512,7 @@ $tests = [
             'pages' => [[
                 'lines' => [['content' => 'Jane Marie Doe', 'confidence' => 0.99]],
             ]],
-        ], 'Jane Marie Doe');
+        ], 'Jane Marie Doe', 'prebuilt-idDocument');
         privateMassIdTestAssert($result['status'] === 'REUPLOAD REQUIRED', 'Unlabeled document text is not reliable name evidence.');
         privateMassIdTestAssert(privateMassIdShouldUseLayoutFallback($result), 'Missing labeled name fields should trigger layout fallback.');
     },

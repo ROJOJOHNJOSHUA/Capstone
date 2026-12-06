@@ -24,6 +24,15 @@ function logPrivateMassIdValidationDiagnostics(array $validation): void
         'confidence' => is_array($diagnostics['confidence'] ?? null)
             ? $diagnostics['confidence']
             : [],
+        'labels_detected' => is_array($diagnostics['labels_detected'] ?? null)
+            ? $diagnostics['labels_detected']
+            : [],
+        'name_comparison' => is_array($diagnostics['name_comparison'] ?? null)
+            ? $diagnostics['name_comparison']
+            : [],
+        'labeled_fields_detected' => is_array($diagnostics['labeled_fields_detected'] ?? null)
+            ? $diagnostics['labeled_fields_detected']
+            : [],
         'reason' => (string) ($diagnostics['reason'] ?? 'unknown'),
         'primary_model' => (string) ($diagnostics['primary_model'] ?? ''),
         'primary_fields_available' => is_array($diagnostics['primary_fields_available'] ?? null)
@@ -31,6 +40,15 @@ function logPrivateMassIdValidationDiagnostics(array $validation): void
             : [],
         'primary_confidence' => is_array($diagnostics['primary_confidence'] ?? null)
             ? $diagnostics['primary_confidence']
+            : [],
+        'primary_labels_detected' => is_array($diagnostics['primary_labels_detected'] ?? null)
+            ? $diagnostics['primary_labels_detected']
+            : [],
+        'primary_name_comparison' => is_array($diagnostics['primary_name_comparison'] ?? null)
+            ? $diagnostics['primary_name_comparison']
+            : [],
+        'primary_labeled_fields_detected' => is_array($diagnostics['primary_labeled_fields_detected'] ?? null)
+            ? $diagnostics['primary_labeled_fields_detected']
             : [],
         'fallback_used' => (bool) ($diagnostics['fallback_used'] ?? false),
         'fallback_reason' => (string) ($diagnostics['fallback_reason'] ?? ''),
@@ -352,14 +370,26 @@ if ($method === 'GET') {
                             $registeredName,
                             $fallbackModel
                         );
+                        if (!privateMassIdHasLabeledNameEvidence($privateMassIdValidation)) {
+                            $privateMassIdValidation['status'] = 'REUPLOAD REQUIRED';
+                            $privateMassIdValidation['diagnostics']['reason'] = 'layout_labeled_name_fields_missing';
+                        }
                         $privateMassIdValidation['diagnostics']['primary_fields_available'] =
                             $primaryDiagnostics['fields_available'] ?? [];
                         $privateMassIdValidation['diagnostics']['primary_confidence'] =
                             $primaryDiagnostics['confidence'] ?? [];
+                        $privateMassIdValidation['diagnostics']['primary_labels_detected'] =
+                            $primaryDiagnostics['labels_detected'] ?? [];
+                        $privateMassIdValidation['diagnostics']['primary_name_comparison'] =
+                            $primaryDiagnostics['name_comparison'] ?? [];
+                        $privateMassIdValidation['diagnostics']['primary_labeled_fields_detected'] =
+                            $primaryDiagnostics['labeled_fields_detected'] ?? [];
                         $privateMassIdValidation['diagnostics']['primary_model'] = $operationModel;
                         $privateMassIdValidation['diagnostics']['primary_reason'] = $primaryReason;
                         $privateMassIdValidation['diagnostics']['fallback_used'] = true;
-                        $privateMassIdValidation['diagnostics']['fallback_reason'] = 'primary_name_incomplete';
+                        $privateMassIdValidation['diagnostics']['fallback_reason'] = $primaryReason === 'name_mismatch'
+                            ? 'layout_rechecked_primary_name_mismatch'
+                            : 'primary_name_incomplete';
                     } else {
                         $privateMassIdValidation['diagnostics']['fallback_used'] = false;
                         $privateMassIdValidation['diagnostics']['fallback_reason'] = 'layout_analysis_failed';
@@ -663,6 +693,7 @@ if (!preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._~-]{1,63}$/', $analysisModel)) {
     errorResponse('The Azure Document Intelligence model configuration is invalid.', 503);
 }
 
+// Leave locale unset so Azure can detect English, Filipino, and mixed-language text.
 $queryParameters = ['api-version' => $apiVersion];
 if ($documentPurpose !== 'private_mass_id') {
     $queryParameters['features'] = 'keyValuePairs';
