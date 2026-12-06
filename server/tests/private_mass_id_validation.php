@@ -87,14 +87,14 @@ $tests = [
         ], 'Jane Marie Doe');
         privateMassIdTestAssert($result['status'] === 'FAILED', 'Matching tokens in an unrelated order must not pass.');
     },
-    'middle name differences do not block given and surname match' => static function (): void {
+    'conflicting middle name fails verification' => static function (): void {
         $analysis = privateMassIdTestStructuredAnalysis([
             'MiddleName' => privateMassIdTestField('Different'),
         ]);
         $result = privateMassIdValidateAnalysis($analysis, 'Jane Marie Doe');
         privateMassIdTestAssert(
-            $result['status'] === 'PASS',
-            'Only the given name and surname should determine ID verification.'
+            $result['status'] === 'FAILED',
+            'A reliable conflicting middle name must not be ignored.'
         );
     },
     'reversed comma name matches' => static function (): void {
@@ -117,29 +117,34 @@ $tests = [
         ], 'Jane Marie Doe');
         privateMassIdTestAssert($result['status'] === 'PASS', 'A fully extracted reversed name should match.');
     },
-    'suffix differences do not block given and surname match' => static function (): void {
+    'conflicting suffixes fail verification' => static function (): void {
         $analysis = privateMassIdTestStructuredAnalysis([
             'Suffix' => privateMassIdTestField('Jr.'),
         ]);
         privateMassIdTestAssert(
-            privateMassIdValidateAnalysis($analysis, 'Jane Marie Doe Sr')['status'] === 'PASS',
-            'Given name and surname should pass regardless of suffix.'
+            privateMassIdValidateAnalysis($analysis, 'Jane Marie Doe Sr')['status'] === 'FAILED',
+            'Conflicting reliable suffixes must not be ignored.'
         );
     },
-    'missing middle name does not block given and surname match' => static function (): void {
+    'missing registered middle name evidence requires reupload' => static function (): void {
         $analysis = privateMassIdTestStructuredAnalysis();
         unset($analysis['documents'][0]['fields']['MiddleName']);
         $result = privateMassIdValidateAnalysis($analysis, 'Jane Marie Doe');
         privateMassIdTestAssert(
-            $result['status'] === 'PASS',
-            'A matching given name and surname should pass when middle-name OCR is missing.'
+            $result['status'] === 'REUPLOAD REQUIRED',
+            'Incomplete extracted names must not pass based on first and last names alone.'
         );
     },
     'middle name can be confirmed from a clear OCR line' => static function (): void {
-        $analysis = privateMassIdTestStructuredAnalysis();
-        unset($analysis['documents'][0]['fields']['MiddleName']);
+        $analysis = [
+            'documents' => [[
+                'fields' => [
+                    'FullName' => privateMassIdTestField('DOE, JANE M.'),
+                ],
+            ]],
+        ];
         $analysis['pages'] = [[
-            'lines' => [['content' => 'DOE, JANE M.', 'confidence' => 0.96]],
+            'lines' => [['content' => 'Full Name: DOE, JANE M.', 'confidence' => 0.96]],
         ]];
         $result = privateMassIdValidateAnalysis($analysis, 'Jane Marie Doe');
         privateMassIdTestAssert($result['status'] === 'PASS', 'A complete high-confidence OCR line should fill the middle-name gap.');
@@ -197,13 +202,13 @@ $tests = [
             'Low-confidence labeled OCR must not pass name verification.'
         );
     },
-    'middle-name OCR uncertainty does not block given and surname match' => static function (): void {
+    'middle-name OCR uncertainty requires reupload' => static function (): void {
         $analysis = privateMassIdTestStructuredAnalysis();
         $analysis['documents'][0]['fields']['MiddleName'] = privateMassIdTestField('Uncertain', 0.5);
         $result = privateMassIdValidateAnalysis($analysis, 'Jane Marie Doe');
         privateMassIdTestAssert(
-            $result['status'] === 'PASS',
-            'Middle-name confidence must not affect given-name and surname matching.'
+            $result['status'] === 'REUPLOAD REQUIRED',
+            'Uncertain middle-name OCR must not be treated as a successful full-name match.'
         );
     },
     'unreadable fields require reupload' => static function (): void {
@@ -216,6 +221,141 @@ $tests = [
             'Jane Marie Doe'
         );
         privateMassIdTestAssert($result['status'] === 'REUPLOAD REQUIRED', 'Low-confidence OCR must require reupload.');
+    },
+    'compound surname and multiple given names match' => static function (): void {
+        $analysis = [
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Juan Carlos'),
+                    'LastName' => privateMassIdTestField('Dela Cruz'),
+                ],
+            ]],
+        ];
+        $result = privateMassIdValidateAnalysis($analysis, 'Juan Carlos Dela Cruz');
+        privateMassIdTestAssert($result['status'] === 'PASS', 'Complete given names and a compound surname should match.');
+    },
+    'middle initial and compound surname match' => static function (): void {
+        $analysis = [
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Maria Angela'),
+                    'MiddleName' => privateMassIdTestField('S.'),
+                    'LastName' => privateMassIdTestField('De La Cruz'),
+                ],
+            ]],
+        ];
+        $result = privateMassIdValidateAnalysis($analysis, 'Maria Angela Soledad De La Cruz');
+        privateMassIdTestAssert($result['status'] === 'PASS', 'A middle initial should match its complete middle name.');
+    },
+    'middle initial is consistent with full name OCR' => static function (): void {
+        $analysis = [
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Maria Angela'),
+                    'MiddleName' => privateMassIdTestField('S.'),
+                    'LastName' => privateMassIdTestField('De La Cruz'),
+                    'FullName' => privateMassIdTestField('Maria Angela Soledad De La Cruz'),
+                ],
+            ]],
+        ];
+        $result = privateMassIdValidateAnalysis($analysis, 'Maria Angela Soledad De La Cruz');
+        privateMassIdTestAssert($result['status'] === 'PASS', 'A middle initial must be consistent with full-name OCR.');
+    },
+    'surname-first compound full name matches' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'documents' => [[
+                'fields' => ['FullName' => privateMassIdTestField('DELA CRUZ, JUAN CARLOS')],
+            ]],
+        ], 'Juan Carlos Dela Cruz');
+        privateMassIdTestAssert($result['status'] === 'PASS', 'Surname-first formatting must preserve compound surnames.');
+    },
+    'different second given name fails despite matching first and surname' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Juan Miguel'),
+                    'LastName' => privateMassIdTestField('Dela Cruz'),
+                ],
+            ]],
+        ], 'Juan Carlos Dela Cruz');
+        privateMassIdTestAssert($result['status'] === 'FAILED', 'A partial first-name match must not pass verification.');
+    },
+    'conflicting OCR name fields require reupload' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Jane'),
+                    'MiddleName' => privateMassIdTestField('Marie'),
+                    'LastName' => privateMassIdTestField('Doe'),
+                    'FullName' => privateMassIdTestField('Janet Marie Doe'),
+                ],
+            ]],
+        ], 'Jane Marie Doe');
+        privateMassIdTestAssert(
+            $result['status'] === 'REUPLOAD REQUIRED'
+                && !privateMassIdShouldUseLayoutFallback($result),
+            'Contradictory OCR name fields must never pass or be overridden by fallback OCR.'
+        );
+    },
+    'conflicting structured and labeled fields require reupload' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'documents' => [[
+                'fields' => [
+                    'FirstName' => privateMassIdTestField('Jane'),
+                    'LastName' => privateMassIdTestField('Doe'),
+                ],
+            ]],
+            'pages' => [[
+                'lines' => [
+                    ['content' => 'Given Names: Janet', 'confidence' => 0.99],
+                    ['content' => 'Last Name: Doe', 'confidence' => 0.99],
+                ],
+            ]],
+        ], 'Jane Doe');
+        privateMassIdTestAssert(
+            $result['status'] === 'REUPLOAD REQUIRED',
+            'Conflicting structured and labeled OCR evidence must not be silently ignored.'
+        );
+    },
+    'conflicting repeated labeled fields are not fallback eligible' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'pages' => [[
+                'lines' => [
+                    ['content' => 'Given Names: Jane', 'confidence' => 0.99],
+                    ['content' => 'Given Names: Janet', 'confidence' => 0.99],
+                    ['content' => 'Last Name: Doe', 'confidence' => 0.99],
+                ],
+            ]],
+        ], 'Jane Doe');
+        privateMassIdTestAssert(
+            $result['status'] === 'REUPLOAD REQUIRED'
+                && $result['diagnostics']['reason'] === 'conflicting_name_fields'
+                && !privateMassIdShouldUseLayoutFallback($result),
+            'Conflicting repeated labels must not be replaced by a fallback match.'
+        );
+    },
+    'unrelated OCR text cannot establish a name match' => static function (): void {
+        $result = privateMassIdValidateAnalysis([
+            'pages' => [[
+                'lines' => [['content' => 'Jane Marie Doe', 'confidence' => 0.99]],
+            ]],
+        ], 'Jane Marie Doe');
+        privateMassIdTestAssert($result['status'] === 'REUPLOAD REQUIRED', 'Unlabeled document text is not reliable name evidence.');
+        privateMassIdTestAssert(privateMassIdShouldUseLayoutFallback($result), 'Missing labeled name fields should trigger layout fallback.');
+    },
+    'diagnostics expose metadata without extracted personal data' => static function (): void {
+        $result = privateMassIdValidateAnalysis(
+            privateMassIdTestStructuredAnalysis(),
+            'Jane Marie Doe',
+            'prebuilt-idDocument'
+        );
+        $diagnostics = json_encode($result['diagnostics']);
+        privateMassIdTestAssert(
+            $result['diagnostics']['model'] === 'prebuilt-idDocument'
+                && !str_contains((string) $diagnostics, 'Jane')
+                && !str_contains((string) $diagnostics, 'Doe'),
+            'Diagnostics should include model metadata but not extracted or registered names.'
+        );
     },
     'evidence binds user stage file and account' => static function (): void {
         $stage = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';

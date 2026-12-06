@@ -12,6 +12,31 @@ require_once __DIR__ . '/../../utils/private_mass_id_validation.php';
 
 header('Cache-Control: no-store, private');
 
+function logPrivateMassIdValidationDiagnostics(array $validation): void
+{
+    $diagnostics = is_array($validation['diagnostics'] ?? null) ? $validation['diagnostics'] : [];
+    error_log('[PrivateMassID] OCR validation ' . json_encode([
+        'status' => (string) ($validation['status'] ?? 'REUPLOAD REQUIRED'),
+        'model' => (string) ($diagnostics['model'] ?? 'unknown'),
+        'fields_available' => is_array($diagnostics['fields_available'] ?? null)
+            ? $diagnostics['fields_available']
+            : [],
+        'confidence' => is_array($diagnostics['confidence'] ?? null)
+            ? $diagnostics['confidence']
+            : [],
+        'reason' => (string) ($diagnostics['reason'] ?? 'unknown'),
+        'primary_model' => (string) ($diagnostics['primary_model'] ?? ''),
+        'primary_fields_available' => is_array($diagnostics['primary_fields_available'] ?? null)
+            ? $diagnostics['primary_fields_available']
+            : [],
+        'primary_confidence' => is_array($diagnostics['primary_confidence'] ?? null)
+            ? $diagnostics['primary_confidence']
+            : [],
+        'fallback_used' => (bool) ($diagnostics['fallback_used'] ?? false),
+        'fallback_reason' => (string) ($diagnostics['fallback_reason'] ?? ''),
+    ], JSON_UNESCAPED_SLASHES));
+}
+
 $auth = requireUser();
 $db = null;
 $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? ''));
@@ -237,14 +262,112 @@ if ($method === 'GET') {
         $registeredName = trim((string) ($profileStmt->fetchColumn() ?: ''));
         $identityHash = privateMassIdIdentityHash($registeredName);
         $stageId = (string) ($operation['validation_stage_id'] ?? '');
+        $operationModel = (string) ($operation['model'] ?? 'prebuilt-idDocument');
         if (
             $registeredName === ''
             || !hash_equals((string) ($operation['identity_hash'] ?? ''), $identityHash)
         ) {
-            $privateMassIdValidation = ['status' => 'REUPLOAD REQUIRED'];
+            $privateMassIdValidation = privateMassIdValidationResult(
+                'REUPLOAD REQUIRED',
+                $operationModel,
+                [],
+                [],
+                'registered_identity_changed_or_missing'
+            );
         } else {
-            $privateMassIdValidation = privateMassIdValidateAnalysis($analyzeResult, $registeredName);
+            $privateMassIdValidation = privateMassIdValidateAnalysis($analyzeResult, $registeredName, $operationModel);
         }
+
+        $primaryReason = (string) ($privateMassIdValidation['diagnostics']['reason'] ?? '');
+        $primaryDiagnostics = is_array($privateMassIdValidation['diagnostics'] ?? null)
+            ? $privateMassIdValidation['diagnostics']
+            : [];
+        $fallbackLocation = trim((string) ($operation['fallback_operation_location'] ?? ''));
+        if (
+            $registeredName !== ''
+            && hash_equals((string) ($operation['identity_hash'] ?? ''), $identityHash)
+            && privateMassIdShouldUseLayoutFallback($privateMassIdValidation)
+        ) {
+            $fallbackModel = (string) ($operation['fallback_model'] ?? 'prebuilt-layout');
+            $fallbackResultId = $fallbackLocation !== ''
+                ? validateAzureDocumentOperationLocation($fallbackLocation, $endpoint, $fallbackModel, $apiVersion)
+                : null;
+            if ($fallbackResultId === null) {
+                $privateMassIdValidation['diagnostics']['fallback_used'] = false;
+                $privateMassIdValidation['diagnostics']['fallback_reason'] = 'layout_fallback_unavailable';
+            } else {
+                $fallbackResponse = azureDocumentHttpRequest(
+                    $fallbackLocation,
+                    'GET',
+                    $apiKey,
+                    null,
+                    min(20, max(1, (int) ceil($timeout - $elapsedSeconds)))
+                );
+                if ($fallbackResponse['error'] !== null) {
+                    if ($fallbackResponse['too_large']) {
+                        unset($_SESSION['azure_ocr_operations'][$operationId]);
+                        errorResponse('Azure returned an unexpectedly large fallback analysis response.', 502);
+                    }
+                    errorResponse(
+                        $fallbackResponse['error'] === 'timeout'
+                            ? 'Azure fallback status polling timed out. The same analysis can be polled again.'
+                            : 'Could not retrieve the Azure fallback analysis status. Retry polling.',
+                        $fallbackResponse['error'] === 'timeout' ? 504 : 503
+                    );
+                }
+
+                $fallbackRetryAfter = azureDocumentRetryAfter($fallbackResponse['headers']);
+                $fallbackStatusCode = (int) $fallbackResponse['status'];
+                if ($fallbackStatusCode === 429) {
+                    errorResponse(
+                        'Azure rate limited the fallback status check. Polling will resume after the indicated delay.',
+                        429,
+                        ['retryAfter' => $fallbackRetryAfter]
+                    );
+                }
+                if ($fallbackStatusCode >= 500) {
+                    errorResponse('Azure fallback status polling is temporarily unavailable. Retry polling.', 503);
+                }
+                if ($fallbackStatusCode < 200 || $fallbackStatusCode >= 300) {
+                    $privateMassIdValidation['diagnostics']['fallback_used'] = false;
+                    $privateMassIdValidation['diagnostics']['fallback_reason'] = 'layout_fallback_unavailable';
+                } else {
+                    $fallbackProviderResponse = json_decode($fallbackResponse['body'], true);
+                    $fallbackAnalysisStatus = is_array($fallbackProviderResponse)
+                        ? strtolower((string) ($fallbackProviderResponse['status'] ?? ''))
+                        : '';
+                    if (in_array($fallbackAnalysisStatus, ['notstarted', 'running'], true)) {
+                        successResponse([
+                            'status' => 'running',
+                            'retryAfter' => $fallbackRetryAfter,
+                            'httpStatus' => $fallbackStatusCode,
+                        ], 'The layout fallback is analyzing the ID name fields.');
+                    }
+                    if (
+                        $fallbackAnalysisStatus === 'succeeded'
+                        && is_array($fallbackProviderResponse['analyzeResult'] ?? null)
+                    ) {
+                        $privateMassIdValidation = privateMassIdValidateAnalysis(
+                            $fallbackProviderResponse['analyzeResult'],
+                            $registeredName,
+                            $fallbackModel
+                        );
+                        $privateMassIdValidation['diagnostics']['primary_fields_available'] =
+                            $primaryDiagnostics['fields_available'] ?? [];
+                        $privateMassIdValidation['diagnostics']['primary_confidence'] =
+                            $primaryDiagnostics['confidence'] ?? [];
+                        $privateMassIdValidation['diagnostics']['primary_model'] = $operationModel;
+                        $privateMassIdValidation['diagnostics']['primary_reason'] = $primaryReason;
+                        $privateMassIdValidation['diagnostics']['fallback_used'] = true;
+                        $privateMassIdValidation['diagnostics']['fallback_reason'] = 'primary_name_incomplete';
+                    } else {
+                        $privateMassIdValidation['diagnostics']['fallback_used'] = false;
+                        $privateMassIdValidation['diagnostics']['fallback_reason'] = 'layout_analysis_failed';
+                    }
+                }
+            }
+        }
+        logPrivateMassIdValidationDiagnostics($privateMassIdValidation);
         storePrivateMassIdEvidence(
             $stageId,
             (int) $auth['user_id'],
@@ -263,6 +386,20 @@ if ($method === 'GET') {
     );
     $deleteRequested = $deleteResponse['error'] === null
         && in_array((int) $deleteResponse['status'], [200, 202, 204], true);
+    $fallbackDeleteRequested = null;
+    $fallbackLocation = trim((string) ($operation['fallback_operation_location'] ?? ''));
+    if ($fallbackLocation !== '') {
+        $fallbackDeleteResponse = azureDocumentHttpRequest(
+            $fallbackLocation,
+            'DELETE',
+            $apiKey,
+            null,
+            10,
+            1024 * 1024
+        );
+        $fallbackDeleteRequested = $fallbackDeleteResponse['error'] === null
+            && in_array((int) $fallbackDeleteResponse['status'], [200, 202, 204], true);
+    }
     $processingDurationMs = max(0, (int) round((microtime(true) - (float) $operation['started_at']) * 1000));
     $debugAllowed = isAzureOcrDebugAllowed($auth, $origin, $allowedRequestOrigins)
         && !empty($operation['debug_requested']);
@@ -277,6 +414,7 @@ if ($method === 'GET') {
         'deleteRequested' => $deleteRequested,
     ];
     if (($operation['document_purpose'] ?? '') === 'private_mass_id') {
+        $responseData['fallbackDeleteRequested'] = $fallbackDeleteRequested;
         $responseData['privateMassIdValidation'] = [
             'status' => (string) ($privateMassIdValidation['status'] ?? 'REUPLOAD REQUIRED'),
             'message' => match ((string) ($privateMassIdValidation['status'] ?? '')) {
@@ -284,6 +422,9 @@ if ($method === 'GET') {
                 'FAILED' => 'ID verification failed. The name on your uploaded ID does not match your registered name. Please upload your own valid ID.',
                 default => 'Unable to read your uploaded ID. Please upload a clearer image or document.',
             },
+            'diagnostics' => is_array($privateMassIdValidation['diagnostics'] ?? null)
+                ? $privateMassIdValidation['diagnostics']
+                : [],
         ];
     } elseif (($operation['document_purpose'] ?? '') === 'mass_intention_receipt') {
         $responseData['receiptValidation'] = $receiptValidation;
@@ -569,6 +710,48 @@ if (validateAzureDocumentOperationLocation($operationLocation, $endpoint, $analy
     errorResponse('Azure accepted the request but returned an invalid operation URL.', 502);
 }
 
+$fallbackModel = '';
+$fallbackOperationLocation = '';
+$fallbackSubmissionStatus = 0;
+if ($documentPurpose === 'private_mass_id') {
+    $fallbackModel = 'prebuilt-layout';
+    $fallbackQuery = http_build_query([
+        'api-version' => $apiVersion,
+        'features' => 'keyValuePairs',
+    ]);
+    $fallbackUrl = rtrim($endpoint, '/')
+        . '/documentintelligence/documentModels/'
+        . rawurlencode($fallbackModel)
+        . ':analyze?'
+        . $fallbackQuery;
+    $fallbackSubmissionResponse = azureDocumentHttpRequest(
+        $fallbackUrl,
+        'POST',
+        $apiKey,
+        $documentBytes,
+        30
+    );
+    if ($fallbackSubmissionResponse['error'] === null && (int) $fallbackSubmissionResponse['status'] === 202) {
+        $candidateFallbackLocation = (string) ($fallbackSubmissionResponse['headers']['operation-location'] ?? '');
+        if (validateAzureDocumentOperationLocation($candidateFallbackLocation, $endpoint, $fallbackModel, $apiVersion) !== null) {
+            $fallbackOperationLocation = $candidateFallbackLocation;
+            $fallbackSubmissionStatus = (int) $fallbackSubmissionResponse['status'];
+        } else {
+            error_log('[PrivateMassID] layout fallback returned an invalid operation location');
+        }
+    } else {
+        $fallbackSubmissionStatus = (int) ($fallbackSubmissionResponse['status'] ?? 0);
+        $fallbackSubmissionError = (string) ($fallbackSubmissionResponse['error'] ?? '');
+        error_log(
+            '[PrivateMassID] layout fallback submission unavailable; http_status='
+            . $fallbackSubmissionStatus
+            . '; transport_error='
+            . $fallbackSubmissionError
+        );
+    }
+}
+unset($documentBytes);
+
 $startedAt = microtime(true);
 $_SESSION['azure_ocr_operations'][$submissionId] = [
     'operation_location' => $operationLocation,
@@ -585,6 +768,9 @@ $_SESSION['azure_ocr_operations'][$submissionId] = [
     'bride_name' => $brideName,
     'groom_name' => $groomName,
     'validation_reservation_id' => $validationReservationId,
+    'fallback_model' => $fallbackModel,
+    'fallback_operation_location' => $fallbackOperationLocation,
+    'fallback_submission_http_status' => $fallbackSubmissionStatus,
 ];
 successResponse([
     'operationId' => $submissionId,

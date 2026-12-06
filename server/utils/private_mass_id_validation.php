@@ -15,7 +15,7 @@ function privateMassIdNormalizeNameTokens(string $value): array
     return array_values(array_filter(array_map('trim', explode(' ', str_replace(',', ' , ', $value)))));
 }
 
-function privateMassIdNameTokensWithoutSeparators(string $value): array
+function privateMassIdCleanNameTokens(string $value): array
 {
     return array_values(array_filter(
         privateMassIdNormalizeNameTokens($value),
@@ -23,7 +23,7 @@ function privateMassIdNameTokensWithoutSeparators(string $value): array
     ));
 }
 
-function privateMassIdParseName(string $value): ?array
+function privateMassIdNameCandidates(string $value): array
 {
     $tokens = privateMassIdNormalizeNameTokens($value);
     while ($tokens !== [] && in_array($tokens[0], ['mr', 'mrs', 'ms', 'miss', 'dr'], true)) {
@@ -32,80 +32,104 @@ function privateMassIdParseName(string $value): ?array
 
     $suffixes = ['jr', 'sr', 'ii', 'iii', 'iv', 'v'];
     $suffix = '';
-    if ($tokens !== [] && in_array(end($tokens), $suffixes, true)) {
-        $suffix = (string) array_pop($tokens);
+    if ($tokens !== [] && in_array(str_replace('.', '', (string) end($tokens)), $suffixes, true)) {
+        $suffix = str_replace('.', '', (string) array_pop($tokens));
     }
-    if (count($tokens) < 2) {
-        return null;
-    }
-
     $commaIndex = array_search(',', $tokens, true);
     if ($commaIndex !== false) {
-        $surname = array_slice($tokens, 0, $commaIndex);
-        $given = array_slice($tokens, $commaIndex + 1);
+        $surname = array_values(array_filter(array_slice($tokens, 0, $commaIndex), static fn(string $token): bool => $token !== ','));
+        $given = array_values(array_filter(array_slice($tokens, $commaIndex + 1), static fn(string $token): bool => $token !== ','));
         if ($surname === [] || $given === []) {
-            return null;
+            return [];
         }
-        return [
-            'first' => array_shift($given),
-            'middle' => $given,
-            'last' => implode(' ', $surname),
-            'suffix' => $suffix,
-        ];
+        return [['tokens' => array_merge($given, $surname), 'suffix' => $suffix]];
     }
 
-    $first = array_shift($tokens);
-    $last = array_pop($tokens);
-    return [
-        'first' => $first,
-        'middle' => $tokens,
-        'last' => $last,
-        'suffix' => $suffix,
-    ];
-}
-
-function privateMassIdParseNameCandidates(string $value): array
-{
-    $standard = privateMassIdParseName($value);
-    if ($standard === null) {
+    $tokens = array_values(array_filter($tokens, static fn(string $token): bool => $token !== ','));
+    if (count($tokens) < 2) {
         return [];
     }
 
-    $candidates = [$standard];
-    $tokens = privateMassIdNormalizeNameTokens($value);
-    if (in_array(',', $tokens, true)) {
-        return $candidates;
-    }
-    while ($tokens !== [] && in_array($tokens[0], ['mr', 'mrs', 'ms', 'miss', 'dr'], true)) {
-        array_shift($tokens);
-    }
-    $suffixes = ['jr', 'sr', 'ii', 'iii', 'iv', 'v'];
-    $suffix = '';
-    if ($tokens !== [] && in_array(end($tokens), $suffixes, true)) {
-        $suffix = (string) array_pop($tokens);
-    }
-    if (count($tokens) >= 2) {
-        $reversed = [
-            'first' => $tokens[1],
-            'middle' => array_slice($tokens, 2),
-            'last' => $tokens[0],
+    $candidates = [['tokens' => $tokens, 'suffix' => $suffix]];
+    for ($prefixLength = 1; $prefixLength < count($tokens); $prefixLength++) {
+        $candidate = [
+            'tokens' => array_merge(array_slice($tokens, $prefixLength), array_slice($tokens, 0, $prefixLength)),
             'suffix' => $suffix,
         ];
-        if ($reversed !== $standard) {
-            $candidates[] = $reversed;
+        $exists = false;
+        foreach ($candidates as $known) {
+            if ($known['tokens'] === $candidate['tokens']) {
+                $exists = true;
+                break;
+            }
+        }
+        if (!$exists) {
+            $candidates[] = $candidate;
         }
     }
     return $candidates;
 }
 
-function privateMassIdPrimaryNamesMatch(array $expected, array $extracted): bool
+function privateMassIdNameSequencesMatch(array $expected, array $extracted): bool
 {
-    return $expected['first'] === $extracted['first']
-        && $expected['last'] === $extracted['last'];
+    if (count($expected['tokens']) !== count($extracted['tokens'])) {
+        return false;
+    }
+
+    $suffixLength = 1;
+    $compoundSurnameStarts = [
+        ['de', 'la'],
+        ['dela'],
+        ['del'],
+        ['de'],
+        ['san'],
+        ['santa'],
+        ['dos'],
+        ['das'],
+        ['van'],
+        ['von'],
+        ['da'],
+        ['di'],
+    ];
+    $tokens = $expected['tokens'];
+    for ($length = 2; $length >= 1; $length--) {
+        if (count($tokens) <= $length) {
+            continue;
+        }
+        $prefix = array_slice($tokens, -$length - 1, $length);
+        foreach ($compoundSurnameStarts as $particle) {
+            if ($prefix === $particle) {
+                $suffixLength = $length + 1;
+                break 2;
+            }
+        }
+    }
+
+    $middleEnd = count($expected['tokens']) - $suffixLength;
+    foreach ($expected['tokens'] as $index => $expectedToken) {
+        $extractedToken = $extracted['tokens'][$index];
+        if ($expectedToken === $extractedToken) {
+            continue;
+        }
+        $isMiddleInitial = $index > 0
+            && $index < $middleEnd
+            && (
+                (strlen($extractedToken) === 1 && str_starts_with($expectedToken, $extractedToken))
+                || (strlen($expectedToken) === 1 && str_starts_with($extractedToken, $expectedToken))
+            );
+        if (!$isMiddleInitial) {
+            return false;
+        }
+    }
+
+    return $expected['suffix'] === ''
+        || $extracted['suffix'] === ''
+        || $expected['suffix'] === $extracted['suffix'];
 }
 
 function privateMassIdField(array $fields, array $aliases): ?array
 {
+    $matchedField = null;
     foreach ($fields as $name => $field) {
         if (!is_string($name) || !is_array($field)) {
             continue;
@@ -115,22 +139,80 @@ function privateMassIdField(array $fields, array $aliases): ?array
             continue;
         }
         $value = $field['valueString'] ?? $field['content'] ?? null;
-        if (!is_string($value) || trim($value) === '') {
-            return ['uncertain' => true];
-        }
         $confidence = $field['confidence'] ?? null;
-        if (!is_numeric($confidence) || (float) $confidence < 0.75) {
-            return ['uncertain' => true];
+        if (!is_string($value) || trim($value) === '' || !is_numeric($confidence) || (float) $confidence < 0.75) {
+            $candidate = [
+                'uncertain' => true,
+                'confidence' => is_numeric($confidence) ? (float) $confidence : null,
+            ];
+        } else {
+            $candidate = ['value' => trim($value), 'confidence' => (float) $confidence];
         }
-        return ['value' => trim($value)];
+        if (
+            is_array($matchedField)
+            && empty($matchedField['uncertain'])
+            && empty($candidate['uncertain'])
+            && privateMassIdFieldValuesDisagree($matchedField, $candidate, in_array('fullname', $aliases, true))
+        ) {
+            return ['uncertain' => true, 'reason' => 'conflicting_name_fields'];
+        }
+        if (!is_array($matchedField) || !empty($matchedField['uncertain'])) {
+            $matchedField = $candidate;
+        }
     }
-    return null;
+    return $matchedField;
+}
+
+function privateMassIdFieldValuesDisagree(?array $first, ?array $second, bool $isFullName = false): bool
+{
+    if (
+        !is_array($first)
+        || !is_array($second)
+        || !empty($first['uncertain'])
+        || !empty($second['uncertain'])
+    ) {
+        return false;
+    }
+    if ($isFullName) {
+        return !privateMassIdMatchedCandidate(
+            privateMassIdNameCandidates((string) $first['value']),
+            privateMassIdNameCandidates((string) $second['value'])
+        );
+    }
+
+    $firstTokens = privateMassIdCleanNameTokens((string) $first['value']);
+    $secondTokens = privateMassIdCleanNameTokens((string) $second['value']);
+    if (count($firstTokens) !== count($secondTokens)) {
+        return true;
+    }
+    foreach ($firstTokens as $index => $token) {
+        $other = $secondTokens[$index];
+        if (
+            $token !== $other
+            && !(strlen($token) === 1 && str_starts_with($other, $token))
+            && !(strlen($other) === 1 && str_starts_with($token, $other))
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function privateMassIdPreferredField(?array $structured, ?array $labeled): ?array
+{
+    if (is_array($structured) && empty($structured['uncertain'])) {
+        return $structured;
+    }
+    if (is_array($labeled) && empty($labeled['uncertain'])) {
+        return $labeled;
+    }
+    return $structured ?? $labeled;
 }
 
 function privateMassIdLineHasNameLabel(string $content): bool
 {
     return preg_match(
-        '/(?:^|[\s\/,:;-])(?:given\s+names?|first\s+names?|middle\s+names?|middle\s+initial|last\s+names?|family\s+names?|surname|suffix|apelyido|pangalan)(?:\s*[:：=–-]\s*|\s+|$)/iu',
+        '/(?:^|[\s\/,:;-])(?:given\s+names?|first\s+names?|middle\s+names?|middle\s+initial|last\s+names?|family\s+names?|surname|suffix|full\s+name|cardholder\s+name|name\s+of\s+(?:holder|cardholder)|apelyido|pangalan)(?:\s*[:：=–-]\s*|\s+|$)/iu',
         $content
     ) === 1;
 }
@@ -197,22 +279,19 @@ function privateMassIdOcrLines(array $analysis): array
     return $lines;
 }
 
-function privateMassIdLabeledField(array $analysis, array $aliases): ?array
+function privateMassIdLabeledField(array $analysis, array $aliases, bool $isFullName = false): ?array
 {
     $lines = privateMassIdOcrLines($analysis);
     $aliasPattern = implode('|', $aliases);
     $labelPattern = '/(?:^|[\s\/,:;-])(?:' . $aliasPattern . ')(?:\s*[:：=–-]\s*|\s+|$)(.*)$/iu';
+    $matchedField = null;
     foreach ($lines as $index => $line) {
         $content = trim($line['content']);
         if (preg_match($labelPattern, $content, $matches) !== 1) {
             continue;
         }
-        if (!is_numeric($line['confidence'] ?? null) || (float) $line['confidence'] < 0.75) {
-            return ['uncertain' => true];
-        }
-
+        $confidence = is_numeric($line['confidence'] ?? null) ? (float) $line['confidence'] : null;
         $value = trim((string) ($matches[1] ?? ''), " \t\n\r\0\x0B:：=–-");
-        $confidence = (float) $line['confidence'];
         if ($value === '') {
             $nextLine = $lines[$index + 1] ?? null;
             if (
@@ -222,152 +301,211 @@ function privateMassIdLabeledField(array $analysis, array $aliases): ?array
                 || (float) $nextLine['confidence'] < 0.75
                 || privateMassIdLineHasNameLabel((string) $nextLine['content'])
             ) {
-                return ['uncertain' => true];
+                return ['uncertain' => true, 'confidence' => $confidence];
             }
             $value = trim((string) $nextLine['content']);
-            $confidence = min($confidence, (float) $nextLine['confidence']);
+            $confidence = $confidence === null ? (float) $nextLine['confidence'] : min($confidence, (float) $nextLine['confidence']);
         }
-        if ($value === '' || $confidence < 0.75) {
-            return ['uncertain' => true];
+        if ($value === '' || $confidence === null || $confidence < 0.75) {
+            return ['uncertain' => true, 'confidence' => $confidence];
         }
-        return ['value' => $value];
-    }
-
-    return null;
-}
-
-function privateMassIdAnalysisLineMatches(array $analysis, array $expected): bool
-{
-    foreach (privateMassIdOcrLines($analysis) as $line) {
+        $candidate = ['value' => $value, 'confidence' => $confidence];
         if (
-            !is_array($line)
-            || !is_string($line['content'] ?? null)
-            || !is_numeric($line['confidence'] ?? null)
-            || (float) $line['confidence'] < 0.75
+            is_array($matchedField)
+            && privateMassIdFieldValuesDisagree($matchedField, $candidate, $isFullName)
         ) {
-            continue;
+            return [
+                'uncertain' => true,
+                'reason' => 'conflicting_name_fields',
+                'confidence' => min($matchedField['confidence'], $confidence),
+            ];
         }
-        $lineTokens = privateMassIdNameTokensWithoutSeparators((string) $line['content']);
-        $lastTokens = explode(' ', $expected['last']);
-        foreach ($lineTokens as $index => $token) {
-            if (
-                $token === $expected['first']
-                && privateMassIdTokenSequenceOccursAtOrAfter($lineTokens, $lastTokens, $index + 1)
-            ) {
-                return true;
-            }
-            if (
-                privateMassIdTokenSequenceMatchesAt($lineTokens, $lastTokens, $index)
-                && privateMassIdTokenSequenceOccursAtOrAfter(
-                    $lineTokens,
-                    [$expected['first']],
-                    $index + count($lastTokens)
-                )
-            ) {
-                return true;
-            }
-        }
+        $matchedField = $candidate;
     }
-    return false;
+
+    return $matchedField;
 }
 
-function privateMassIdTokenSequenceMatchesAt(array $tokens, array $expected, int $offset): bool
+function privateMassIdNameFieldsConflict(?array $first, ?array $middle, ?array $last, ?array $fullName): bool
 {
-    if ($expected === [] || $offset < 0 || $offset + count($expected) > count($tokens)) {
+    if (!is_array($first) || !is_array($last) || !is_array($fullName)) {
         return false;
     }
-    foreach ($expected as $index => $token) {
-        if ($tokens[$offset + $index] !== $token) {
+
+    $firstTokens = privateMassIdCleanNameTokens((string) $first['value']);
+    $middleTokens = is_array($middle) && empty($middle['uncertain'])
+        ? privateMassIdCleanNameTokens((string) $middle['value'])
+        : [];
+    $lastTokens = privateMassIdCleanNameTokens((string) $last['value']);
+    foreach (privateMassIdNameCandidates((string) $fullName['value']) as $candidate) {
+        $tokens = $candidate['tokens'];
+        $hasAnchoredParts = count($tokens) >= count($firstTokens) + count($lastTokens)
+            && array_slice($tokens, 0, count($firstTokens)) === $firstTokens
+            && array_slice($tokens, -count($lastTokens)) === $lastTokens;
+        if (!$hasAnchoredParts) {
+            continue;
+        }
+        if ($middleTokens === []) {
+            return false;
+        }
+        $assembled = array_merge($firstTokens, $middleTokens, $lastTokens);
+        if (privateMassIdNameSequencesMatch(
+            $candidate,
+            ['tokens' => $assembled, 'suffix' => $candidate['suffix']]
+        )) {
             return false;
         }
     }
     return true;
 }
 
-function privateMassIdTokenSequenceOccursAtOrAfter(array $tokens, array $expected, int $start): bool
+function privateMassIdMatchedCandidate(array $registeredCandidates, array $extractedCandidates): bool
 {
-    for ($offset = max(0, $start); $offset + count($expected) <= count($tokens); $offset++) {
-        if (privateMassIdTokenSequenceMatchesAt($tokens, $expected, $offset)) {
-            return true;
+    foreach ($registeredCandidates as $expected) {
+        foreach ($extractedCandidates as $extracted) {
+            if (privateMassIdNameSequencesMatch($expected, $extracted)) {
+                return true;
+            }
         }
     }
     return false;
 }
 
-function privateMassIdAnalysisLineMatchesAny(array $analysis, array $expectedNames): bool
+function privateMassIdValidationResult(string $status, string $model, array $available, array $confidence, string $reason): array
 {
-    foreach ($expectedNames as $expected) {
-        if (privateMassIdAnalysisLineMatches($analysis, $expected)) {
-            return true;
-        }
-    }
-    return false;
+    return [
+        'status' => $status,
+        'diagnostics' => [
+            'model' => $model,
+            'fields_available' => $available,
+            'confidence' => $confidence,
+            'reason' => $reason,
+        ],
+    ];
 }
 
-function privateMassIdValidateAnalysis(array $analysis, string $registeredName): array
+function privateMassIdShouldUseLayoutFallback(array $validation): bool
 {
-    $expectedNames = privateMassIdParseNameCandidates($registeredName);
+    return ($validation['status'] ?? '') === 'REUPLOAD REQUIRED'
+        && in_array(
+            (string) ($validation['diagnostics']['reason'] ?? ''),
+            [
+                'name_fields_missing',
+                'low_confidence_or_incomplete_name',
+                'extracted_name_incomplete',
+            ],
+            true
+        );
+}
+
+function privateMassIdValidateAnalysis(array $analysis, string $registeredName, string $model = 'unknown'): array
+{
+    $expectedNames = privateMassIdNameCandidates($registeredName);
+    $available = [
+        'first_name' => false,
+        'middle_name' => false,
+        'last_name' => false,
+        'suffix' => false,
+        'full_name' => false,
+    ];
+    $confidence = [];
     if ($expectedNames === []) {
-        return ['status' => 'REUPLOAD REQUIRED'];
+        return privateMassIdValidationResult('REUPLOAD REQUIRED', $model, $available, $confidence, 'registered_name_unparseable');
     }
 
     $fields = $analysis['documents'][0]['fields'] ?? [];
     $fields = is_array($fields) ? $fields : [];
 
-    $first = privateMassIdField($fields, ['firstname', 'givenname', 'givennames']);
-    $last = privateMassIdField($fields, ['lastname', 'surname', 'familyname']);
-    $fullName = privateMassIdField($fields, ['fullname', 'cardholdername', 'personname']);
-    $first = $first ?? privateMassIdLabeledField($analysis, ['given\s+names?', 'first\s+names?', 'pangalan']);
-    $last = $last ?? privateMassIdLabeledField(
+    $structuredFirst = privateMassIdField($fields, ['firstname', 'givenname', 'givennames']);
+    $labeledFirst = privateMassIdLabeledField($analysis, ['given\s+names?', 'first\s+names?', 'pangalan']);
+    $structuredMiddle = privateMassIdField($fields, ['middlename', 'middleinitial', 'middlenames']);
+    $labeledMiddle = privateMassIdLabeledField($analysis, ['middle\s+names?', 'middle\s+initial', 'gitnang\s+pangalan']);
+    $structuredLast = privateMassIdField($fields, ['lastname', 'surname', 'familyname']);
+    $labeledLast = privateMassIdLabeledField($analysis, ['last\s+names?', 'family\s+names?', 'surname', 'apelyido']);
+    $structuredSuffix = privateMassIdField($fields, ['suffix', 'namesuffix']);
+    $labeledSuffix = privateMassIdLabeledField($analysis, ['suffix']);
+    $structuredFullName = privateMassIdField($fields, ['fullname', 'cardholdername', 'personname']);
+    $labeledFullName = privateMassIdLabeledField(
         $analysis,
-        ['last\s+names?', 'family\s+names?', 'surname', 'apelyido']
+        ['full\s+name', 'cardholder\s+name', 'name\s+of\s+(?:holder|cardholder)'],
+        true
     );
-    foreach ([$first, $last, $fullName] as $field) {
-        if (is_array($field) && !empty($field['uncertain'])) {
-            return ['status' => 'REUPLOAD REQUIRED'];
+    $first = privateMassIdPreferredField($structuredFirst, $labeledFirst);
+    $middle = privateMassIdPreferredField($structuredMiddle, $labeledMiddle);
+    $last = privateMassIdPreferredField($structuredLast, $labeledLast);
+    $suffix = privateMassIdPreferredField($structuredSuffix, $labeledSuffix);
+    $fullName = privateMassIdPreferredField($structuredFullName, $labeledFullName);
+
+    $conflictingFieldSources = privateMassIdFieldValuesDisagree($structuredFirst, $labeledFirst)
+        || privateMassIdFieldValuesDisagree($structuredMiddle, $labeledMiddle)
+        || privateMassIdFieldValuesDisagree($structuredLast, $labeledLast)
+        || privateMassIdFieldValuesDisagree($structuredSuffix, $labeledSuffix)
+        || privateMassIdFieldValuesDisagree($structuredFullName, $labeledFullName, true)
+        || in_array('conflicting_name_fields', array_map(
+            static fn($field): string => is_array($field) ? (string) ($field['reason'] ?? '') : '',
+            [$structuredFirst, $labeledFirst, $structuredMiddle, $labeledMiddle, $structuredLast, $labeledLast, $structuredSuffix, $labeledSuffix, $structuredFullName, $labeledFullName]
+        ), true);
+
+    $sourceFields = [
+        'first_name' => $first,
+        'middle_name' => $middle,
+        'last_name' => $last,
+        'suffix' => $suffix,
+        'full_name' => $fullName,
+    ];
+    foreach ($sourceFields as $key => $field) {
+        $available[$key] = is_array($field);
+        if (is_array($field) && is_numeric($field['confidence'] ?? null)) {
+            $confidence[$key] = round((float) $field['confidence'], 3);
         }
     }
 
-    if (is_array($first) && is_array($last)) {
-        $firstTokens = privateMassIdNameTokensWithoutSeparators((string) $first['value']);
-        $lastTokens = privateMassIdNameTokensWithoutSeparators((string) $last['value']);
-        $knownSuffixes = ['jr', 'sr', 'ii', 'iii', 'iv', 'v'];
-        if ($lastTokens !== [] && in_array(end($lastTokens), $knownSuffixes, true)) {
-            array_pop($lastTokens);
-        }
-        $extracted = $firstTokens !== [] && $lastTokens !== []
-            ? [
-                'first' => $firstTokens[0],
-                'middle' => [],
-                'last' => implode(' ', $lastTokens),
-                'suffix' => '',
-            ]
-            : null;
-    } elseif (is_array($fullName)) {
-        $extractedNames = privateMassIdParseNameCandidates((string) $fullName['value']);
-        $extracted = $extractedNames[0] ?? null;
+    if ($conflictingFieldSources) {
+        return privateMassIdValidationResult('REUPLOAD REQUIRED', $model, $available, $confidence, 'conflicting_name_fields');
+    }
+
+    $hasReliableFullName = is_array($fullName) && empty($fullName['uncertain']);
+    $hasReliableParts = is_array($first)
+        && empty($first['uncertain'])
+        && is_array($last)
+        && empty($last['uncertain']);
+    if (!$hasReliableFullName && !$hasReliableParts) {
+        $reason = in_array(true, array_map(
+            static fn($field): bool => is_array($field) && !empty($field['uncertain']),
+            $sourceFields
+        ), true) ? 'low_confidence_or_incomplete_name' : 'name_fields_missing';
+        return privateMassIdValidationResult('REUPLOAD REQUIRED', $model, $available, $confidence, $reason);
+    }
+
+    if ($hasReliableFullName && $hasReliableParts && privateMassIdNameFieldsConflict($first, $middle, $last, $fullName)) {
+        return privateMassIdValidationResult('REUPLOAD REQUIRED', $model, $available, $confidence, 'conflicting_name_fields');
+    }
+
+    if ($hasReliableFullName) {
+        $extractedNames = privateMassIdNameCandidates((string) $fullName['value']);
     } else {
-        return [
-            'status' => privateMassIdAnalysisLineMatchesAny($analysis, $expectedNames)
-                ? 'PASS'
-                : 'REUPLOAD REQUIRED',
-        ];
+        $structuredName = trim(
+            (string) $first['value'] . ' '
+            . (is_array($middle) && empty($middle['uncertain']) ? (string) $middle['value'] . ' ' : '')
+            . (string) $last['value'] . ' '
+            . (is_array($suffix) && empty($suffix['uncertain']) ? (string) $suffix['value'] : '')
+        );
+        $extractedNames = privateMassIdNameCandidates($structuredName);
     }
 
-    if ($extracted === null) {
-        return ['status' => 'REUPLOAD REQUIRED'];
+    if ($extractedNames === []) {
+        return privateMassIdValidationResult('REUPLOAD REQUIRED', $model, $available, $confidence, 'extracted_name_incomplete');
     }
-    if (!isset($extractedNames)) {
-        $extractedNames = [$extracted];
+    if (privateMassIdMatchedCandidate($expectedNames, $extractedNames)) {
+        return privateMassIdValidationResult('PASS', $model, $available, $confidence, 'name_match');
     }
-    foreach ($expectedNames as $expected) {
-        foreach ($extractedNames as $candidate) {
-            if (privateMassIdPrimaryNamesMatch($expected, $candidate)) {
-                return ['status' => 'PASS'];
-            }
-        }
+
+    $expectedTokenCount = count($expectedNames[0]['tokens']);
+    $extractedTokenCount = count($extractedNames[0]['tokens']);
+    if ($extractedTokenCount < $expectedTokenCount) {
+        return privateMassIdValidationResult('REUPLOAD REQUIRED', $model, $available, $confidence, 'extracted_name_incomplete');
     }
-    return ['status' => 'FAILED'];
+    return privateMassIdValidationResult('FAILED', $model, $available, $confidence, 'name_mismatch');
 }
 
 function privateMassIdIdentityHash(string $registeredName): string
