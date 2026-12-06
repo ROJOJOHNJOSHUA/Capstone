@@ -27,11 +27,11 @@ function isAzureOcrRequestVerified(
     string $fetchSite
 ): bool {
     $originIsAllowed = $origin !== '' && in_array($origin, $allowedOrigins, true);
-    $originlessSameOriginPoll = strtoupper($method) === 'GET'
+    $originlessSameOriginRequest = in_array(strtoupper(trim($method)), ['GET', 'POST'], true)
         && $origin === ''
         && strtolower(trim($fetchSite)) === 'same-origin';
 
-    return ($originIsAllowed || $originlessSameOriginPoll)
+    return ($originIsAllowed || $originlessSameOriginRequest)
         && strtolower(trim($requestedWith)) === 'xmlhttprequest';
 }
 
