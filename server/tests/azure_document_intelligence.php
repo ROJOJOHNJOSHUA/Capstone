@@ -54,15 +54,8 @@ if (
         'XMLHttpRequest',
         'same-origin'
     )
-    || !isAzureOcrRequestVerified(
-        'POST',
-        '',
-        $allowedOrigins,
-        'XMLHttpRequest',
-        'same-origin'
-    )
     || isAzureOcrRequestVerified('GET', '', $allowedOrigins, 'XMLHttpRequest', 'cross-site')
-    || isAzureOcrRequestVerified('POST', '', $allowedOrigins, 'XMLHttpRequest', 'cross-site')
+    || isAzureOcrRequestVerified('POST', '', $allowedOrigins, 'XMLHttpRequest', 'same-origin')
     || isAzureOcrRequestVerified(
         'GET',
         'http://untrusted.example',
