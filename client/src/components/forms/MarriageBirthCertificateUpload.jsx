@@ -780,7 +780,7 @@ export default function MarriageBirthCertificateUpload({
 
           {!slot.file && (
             <label className={`mt-3 inline-flex items-center rounded-lg border border-[#e3d9c7] bg-[#f5e8c9] px-3.5 py-2.5 text-xs font-semibold text-[#6d552b] hover:bg-[#eddbb3] ${uploadDisabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}>
-              Select certificate
+              Upload {ROLES[index]} Birth Certificate
               <input
                 type="file"
                 className="sr-only"
@@ -1135,9 +1135,6 @@ export default function MarriageBirthCertificateUpload({
           )}
         </div>
       ))}
-      <p className="text-xs leading-5 text-slate-500">
-        Review every value in the Bride and Groom steps. Unreadable or missing required values remain blank for manual entry.
-      </p>
     </section>
   );
 }

@@ -362,6 +362,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
         errorResponse('Invalid reservation_date.', 422, ['reservation_date' => 'Please choose a valid date.']);
     }
+    $holidayMessage = 'The selected date is unavailable due to a holiday or parish closure. Please choose another date.';
+    if (parishHolidayIsRestricted($db, (string) $data['service_type'], $date)) {
+        errorResponse($holidayMessage, 422, ['reservation_date' => $holidayMessage]);
+    }
     if ($date < parishToday()->format('Y-m-d')) {
         errorResponse('Reservation date cannot be in the past.', 422, ['reservation_date' => 'Please choose today or a future date.']);
     }
@@ -776,6 +780,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $availabilityLockAcquired = acquireParishAvailabilityLock($db);
         if (!$availabilityLockAcquired) {
             throw new RuntimeException('Parish availability is being updated. Please try again.');
+        }
+        if (parishHolidayIsRestricted($db, (string) $data['service_type'], $date)) {
+            throw new DomainException($holidayMessage);
         }
         $selectedSchedule = parishSlotSchedule($db, (string) $data['service_type'], $date, $time);
         if (!$selectedSchedule

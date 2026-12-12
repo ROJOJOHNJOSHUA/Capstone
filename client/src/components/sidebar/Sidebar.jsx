@@ -16,6 +16,10 @@ function IconFolder({ className = 'h-[18px] w-[18px]' }) {
   return <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9.25A2.25 2.25 0 0118.25 20h-13A2.25 2.25 0 013 17.75V7.75a1.25 1.25 0 011.25-1.25z" /><path d="M3.5 9h17" /></svg>;
 }
 
+function IconCertificate({ className = 'h-[18px] w-[18px]' }) {
+  return <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 7h8M8 11h8M8 15h5" /><circle cx="16.5" cy="16.5" r="2.25" /></svg>;
+}
+
 function IconChart({ className = 'h-[18px] w-[18px]' }) {
   return <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 19V5M4 19h16" /><path d="M7 15l3-4 3 2 5-7" /></svg>;
 }
@@ -41,6 +45,7 @@ export default function Sidebar({ isMobileOpen = false, onClose = () => {}, onRe
     { to: '/make-request', label: 'Make a Request', Icon: IconReservations },
     { to: '/reservations', label: t('nav.viewReservation'), Icon: IconReservations },
     { to: '/appointments', label: t('nav.viewAppointment'), Icon: IconAppointments },
+    { to: '/certificate-requests', label: 'View Certificate Request', Icon: IconCertificate },
     { to: '/settings', label: t('nav.settings'), Icon: IconSettings },
   ];
 
@@ -49,6 +54,7 @@ export default function Sidebar({ isMobileOpen = false, onClose = () => {}, onRe
     { to: '/admin/parish-calendar', label: 'Parish Calendar', Icon: IconCalendar },
     { to: '/admin/reservations', label: t('sidebar.reservations'), Icon: IconReservations },
     { to: '/admin/appointments', label: t('sidebar.appointments'), Icon: IconAppointments },
+    { to: '/admin/certificate-requests', label: 'Certificate Requests', Icon: IconCertificate },
     { to: '/admin/records', label: t('sidebar.records'), Icon: IconFolder },
     { to: '/admin/users', label: t('sidebar.users'), Icon: IconProfile },
   ];

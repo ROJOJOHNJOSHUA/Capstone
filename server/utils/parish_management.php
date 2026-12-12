@@ -4,7 +4,7 @@ require_once __DIR__ . '/schedule.php';
 
 function parishManagementServiceTypes(): array
 {
-    return ['Marriage', 'Funeral', 'Baptism', 'Private Mass', 'Mass Intention', 'Appointment'];
+    return ['Marriage', 'Funeral', 'Baptism', 'Private Mass', 'Mass Intention', 'Appointment', 'Certificate'];
 }
 
 function parishManagementDayNames(): array
@@ -92,7 +92,8 @@ function parishScheduleSlots(PDO $db, string $serviceType, string $date): array
 function getActiveParishClosures(PDO $db, string $serviceType, string $date, ?int $excludeClosureId = null): array
 {
     $sql = "SELECT c.id, c.closure_name, c.start_date, c.end_date, c.closure_period,
-                   c.start_time, c.end_time, c.reason
+                   c.start_time, c.end_time, c.reason,
+                   EXISTS (SELECT 1 FROM parish_holiday_seed hs WHERE hs.closure_id = c.id) AS is_holiday
             FROM parish_closures c
             INNER JOIN parish_closure_services cs ON cs.closure_id = c.id
             WHERE c.status = 'Active'
@@ -113,7 +114,8 @@ function getActiveParishClosuresForRange(PDO $db, string $serviceType, string $s
 {
     $stmt = $db->prepare(
         "SELECT c.id, c.closure_name, c.start_date, c.end_date, c.closure_period,
-                c.start_time, c.end_time, c.reason
+                c.start_time, c.end_time, c.reason,
+                EXISTS (SELECT 1 FROM parish_holiday_seed hs WHERE hs.closure_id = c.id) AS is_holiday
          FROM parish_closures c
          INNER JOIN parish_closure_services cs ON cs.closure_id = c.id
          WHERE c.status = 'Active'
@@ -199,11 +201,29 @@ function findParishSlotClosureInRows(array $closures, string $date, string $time
         if ($date < (string) $closure['start_date'] || $date > (string) $closure['end_date']) {
             continue;
         }
+
         if (parishClosureOverlapsSlot($closure, $date, $time, $durationMinutes)) {
             return $closure;
         }
     }
     return null;
+}
+
+function parishHolidayNamesInRows(array $closures, string $date): array
+{
+    $names = [];
+    foreach ($closures as $closure) {
+        if (!empty($closure['is_holiday']) && $closure['closure_period'] === 'whole_day'
+            && $date >= $closure['start_date'] && $date <= $closure['end_date']) {
+            $names[(string) $closure['closure_name']] = true;
+        }
+    }
+    return array_keys($names);
+}
+
+function parishHolidayIsRestricted(PDO $db, string $serviceType, string $date): bool
+{
+    return parishHolidayNamesInRows(getActiveParishClosures($db, $serviceType, $date), $date) !== [];
 }
 
 function parishSlotSchedule(PDO $db, string $serviceType, string $date, string $time): ?array
@@ -241,6 +261,14 @@ function parishBookingRows(PDO $db, string $serviceType, ?string $startDate = nu
              INNER JOIN users u ON u.id = a.user_id
              WHERE a.appointment_date BETWEEN ? AND ?
                AND a.status IN ('Pending', 'Approved')"
+        );
+    } elseif ($serviceType === 'Certificate') {
+        $stmt = $db->prepare(
+            "SELECT c.id, 'Certificate' AS service_type, c.certificate_type AS purpose,
+                    c.claiming_date AS booking_date, NULL AS booking_time, c.status, c.fullname
+             FROM certificate_requests c
+             WHERE c.claiming_date BETWEEN ? AND ?
+               AND c.status IN ('Pending', 'Approved')"
         );
     } else {
         $stmt = $db->prepare(
@@ -295,6 +323,10 @@ function parishClosureChangeConflicts(PDO $db, array $closure, array $serviceTyp
             (string) $closure['start_date'],
             (string) $closure['end_date']
         ) as $booking) {
+            if ($serviceType === 'Certificate') {
+                $conflicts[] = formatParishBookingConflict($booking);
+                continue;
+            }
             $time = normalizeTime((string) $booking['booking_time']);
             $schedule = parishSlotSchedule($db, $serviceType, (string) $booking['booking_date'], $time);
             $duration = (int) ($schedule['duration_minutes'] ?? 0);
@@ -311,14 +343,14 @@ function formatParishBookingConflict(array $booking): array
     $type = (string) ($booking['service_type'] ?? '');
     $id = (int) ($booking['id'] ?? 0);
     return [
-        'booking_key' => ($type === 'Appointment' ? 'appointment:' : 'reservation:') . $id,
+        'booking_key' => ($type === 'Appointment' ? 'appointment:' : ($type === 'Certificate' ? 'certificate:' : 'reservation:')) . $id,
         'id' => $id,
-        'display_id' => ($type === 'Appointment' ? 'APT-' : 'RES-') . str_pad((string) $id, 5, '0', STR_PAD_LEFT),
+        'display_id' => ($type === 'Appointment' ? 'APT-' : ($type === 'Certificate' ? 'CRT-' : 'RES-')) . str_pad((string) $id, 5, '0', STR_PAD_LEFT),
         'parishioner_name' => (string) ($booking['fullname'] ?? ''),
         'service_type' => $type,
         'purpose' => (string) ($booking['purpose'] ?? $type),
         'date' => (string) ($booking['booking_date'] ?? ''),
-        'time' => normalizeTime((string) ($booking['booking_time'] ?? '')),
+        'time' => $type === 'Certificate' ? null : normalizeTime((string) ($booking['booking_time'] ?? '')),
         'status' => (string) ($booking['status'] ?? ''),
     ];
 }

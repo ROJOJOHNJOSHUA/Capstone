@@ -23,7 +23,7 @@ export function AffectedBookings({ bookings, acknowledged, onAcknowledge }) {
     <section className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950" role="alert">
       <div>
         <h3 className="font-semibold">Existing bookings may be affected</h3>
-        <p className="mt-1 text-sm">Review the listed reservations and appointments. They will not be cancelled or changed automatically.</p>
+        <p className="mt-1 text-sm">Review the listed reservations, appointments and certificate requests. They will not be cancelled or changed automatically.</p>
       </div>
       <div className="max-h-64 overflow-auto rounded-lg border border-amber-200 bg-white">
         <table className="min-w-full text-left text-xs">

@@ -21,6 +21,17 @@ function IconCalendar({ className = 'h-6 w-6' }) {
   );
 }
 
+function IconCertificate({ className = 'h-6 w-6' }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="4" y="3" width="16" height="18" rx="2" />
+      <path d="M8 7h8M8 11h8M8 15h5" />
+      <circle cx="16.5" cy="16.5" r="2.25" />
+      <path d="M15.25 18.5l-.5 2.25 1.75-1 1.75 1-.5-2.25" />
+    </svg>
+  );
+}
+
 const REQUEST_CARDS = [
   {
     to: '/reservations?new=1',
@@ -40,13 +51,22 @@ const REQUEST_CARDS = [
     description: 'Schedule a meeting or appointment with the parish office for your concerns and requests.',
     cta: 'Make Appointment',
   },
+  {
+    to: '/certificate-requests?new=1',
+    image: '/History.png',
+    imageAlt: 'Parish certificate records',
+    Icon: IconCertificate,
+    title: 'Getting a Request',
+    description: 'Request a parish certificate such as Marriage, Baptism, Death/Burial, or Confirmation and select your preferred claiming date.',
+    cta: 'Request Certificate',
+  },
 ];
 
 export default function MakeRequest() {
   return (
     <DashboardLayout>
       <div className="mx-auto w-full max-w-5xl">
-        <div className="grid gap-6 md:grid-cols-2">
+        <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
           {REQUEST_CARDS.map(({ to, image, imageAlt, Icon, title, description, cta }) => (
             <div
               key={title}

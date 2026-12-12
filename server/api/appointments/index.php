@@ -8,12 +8,15 @@ require_once __DIR__ . '/../../utils/schedule.php';
 require_once __DIR__ . '/../../middleware/auth.php';
 require_once __DIR__ . '/../../utils/notifications.php';
 require_once __DIR__ . '/../../utils/sms.php';
+require_once __DIR__ . '/../../utils/appointment_sms.php';
 require_once __DIR__ . '/../../utils/system_logs.php';
 require_once __DIR__ . '/../../utils/parish_management.php';
+require_once __DIR__ . '/../../utils/appointment_duplicates.php';
 
 $auth = requireAuth();
 $db = getDB();
 $isAdmin = ($auth['role'] ?? '') === 'admin';
+$certificateRequestPurposes = [];
 
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     $status = $_GET['status'] ?? '';
@@ -83,14 +86,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!preg_match('/^\d{2}:\d{2}:\d{2}$/', $time)) {
         errorResponse('Invalid appointment_time.', 422, ['appointment_time' => 'Please choose a valid time slot.']);
     }
+    $holidayMessage = 'The selected date is unavailable due to a holiday or parish closure. Please choose another date.';
+    if (parishHolidayIsRestricted($db, 'Appointment', $date)) {
+        errorResponse($holidayMessage, 422, ['appointment_date' => $holidayMessage]);
+    }
 
     $purposeSelection = trim((string) ($data['purpose'] ?? ''));
     $purposeOptions = [
-        'Request Certificate of Marriage',
         'Request Pre-Cana Seminar Certificate',
-        'Request Certificate of Baptism',
-        'Request Certificate of Confirmation',
-        'Request Certificate of Death/Burial',
         'Request Correction for Church Record',
         'Request Copy of Church Record',
         'Sacramental Inquiry',
@@ -111,6 +114,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         errorResponse('Please choose a valid appointment purpose.', 422, ['purpose' => 'Please choose a valid appointment purpose.']);
     }
 
+    $storedPurpose = sanitizeString($purposeToSave);
     $expiredSlotMessage = 'The selected appointment time is no longer available. Please select another time slot.';
     if (!appointmentSlotIsInFuture($date, $time)) {
         errorResponse($expiredSlotMessage, 422, ['appointment_time' => $expiredSlotMessage]);
@@ -127,7 +131,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         "SELECT id FROM appointments WHERE appointment_date = ? AND appointment_time = ? AND status != 'Rejected' AND status != 'Cancelled' LIMIT 1"
     );
     $stmt = $db->prepare(
-        'INSERT INTO appointments (user_id, appointment_date, appointment_time, purpose, status) VALUES (?, ?, ?, ?, ?)'
+        'INSERT INTO appointments (user_id, appointment_date, appointment_time, purpose, status, remarks) VALUES (?, ?, ?, ?, ?, ?)'
     );
 
     $availabilityLockAcquired = false;
@@ -138,18 +142,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             throw new RuntimeException('Parish availability is being updated. Please try again.');
         }
 
+        if (parishHolidayIsRestricted($db, 'Appointment', $date)) {
+            throw new DomainException($holidayMessage);
+        }
         $appointmentSchedule = parishSlotSchedule($db, 'Appointment', $date, $time);
         if (!$appointmentSchedule
             || findParishSlotClosure($db, 'Appointment', $date, $time, (int) ($appointmentSchedule['duration_minutes'] ?? 0))) {
             throw new DomainException($availabilityChangedMessage);
-        }
-
-        $check->execute([$date, $time]);
-        if ($check->fetch()) {
-            $db->rollBack();
-            releaseParishAvailabilityLock($db);
-            $availabilityLockAcquired = false;
-            errorResponse('This date and time slot is already booked.', 409);
         }
 
         if (!appointmentSlotIsInFuture($date, $time)) {
@@ -159,12 +158,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             errorResponse($expiredSlotMessage, 422, ['appointment_time' => $expiredSlotMessage]);
         }
 
+        $isDuplicate = appointmentPurposeAlreadyBooked($db, (int) $auth['user_id'], $date, $storedPurpose, true);
+        if (!$isDuplicate) {
+            $check->execute([$date, $time]);
+            if ($check->fetch()) {
+                $db->rollBack();
+                releaseParishAvailabilityLock($db);
+                $availabilityLockAcquired = false;
+                errorResponse('This date and time slot is already booked.', 409);
+            }
+        }
+
         $stmt->execute([
             (int) $auth['user_id'],
             $date,
             $time,
-            sanitizeString($purposeToSave),
-            'Approved',
+            $storedPurpose,
+            $isDuplicate ? 'Rejected' : 'Approved',
+            $isDuplicate ? APPOINTMENT_DUPLICATE_MESSAGE : null,
         ]);
 
         $newId = (int) $db->lastInsertId();
@@ -208,6 +219,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         : $time;
     $appointmentLabel = 'APT-' . str_pad((string) $newId, 5, '0', STR_PAD_LEFT);
 
+    if ($isDuplicate) {
+        logSystemAction($db, (int) $auth['user_id'], 'Appointment Rejected', 'Appointment', "Automatically rejected duplicate appointment {$appointmentLabel}.", 'Appointment', $newId);
+        successResponse(
+            ['id' => $newId, 'appointment_id' => $appointmentLabel, 'status' => 'Rejected'],
+            APPOINTMENT_DUPLICATE_MESSAGE,
+            201
+        );
+    }
+
     notifyAdmins(
         $db,
         'appointment',
@@ -219,15 +239,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     );
 
     if ($purposeSelection === 'Request Pre-Cana Seminar Certificate') {
-        $priestContactStmt = $db->prepare('SELECT contact_number FROM priest_contacts WHERE id = 1 LIMIT 1');
-        $priestContactStmt->execute();
-        $priestPhone = trim((string) $priestContactStmt->fetchColumn());
-        if ($priestPhone !== '') {
-            $priestSmsMessage = "Good day, Father! You have a Pre-Cana Seminar on {$appointmentDateLabel} at {$appointmentTimeLabel} at Holy Family Parish.";
-            sendSMS($db, (int) $auth['user_id'], $priestPhone, $priestSmsMessage);
-        } else {
-            error_log('Pre-Cana appointment SMS not sent: Priest Contact number is not configured.');
+        $contactError = null;
+        try {
+            $priestContactStmt = $db->prepare('SELECT contact_number FROM priest_contacts WHERE id = 1 LIMIT 1');
+            $priestContactStmt->execute();
+            $priestPhone = trim((string) $priestContactStmt->fetchColumn());
+            if ($priestPhone === '') {
+                $contactError = 'Priest contact number is not configured.';
+            }
+        } catch (PDOException $e) {
+            error_log('Pre-Cana priest contact lookup failed: ' . $e->getMessage());
+            $priestPhone = '';
+            $contactError = 'Priest contact number could not be retrieved.';
         }
+        $priestSmsMessage = preCanaPriestSmsMessage($appointmentDateLabel, $appointmentTimeLabel);
+        sendPreCanaSmsOnce($db, $newId, (int) $auth['user_id'], 'priest', $priestPhone, $priestSmsMessage, $contactError);
     }
 
     $wantsUpdates = userWantsAppointmentUpdates($db, (int) $auth['user_id']);
@@ -237,8 +263,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $userPhone = (string) $profile['phone'];
         if ($userPhone) {
-            $smsMessage = "Holy Family Parish: Your appointment for {$purposeToSave} has been approved for {$appointmentDateLabel} at {$appointmentTimeLabel}. Appointment ID: {$appointmentLabel}. Please arrive on time. Thank you.";
-            sendSMS($db, (int) $auth['user_id'], $userPhone, $smsMessage);
+            $authorizationReminder = in_array($purposeToSave, $certificateRequestPurposes, true)
+                ? ' If a representative will claim the certificate on your behalf, please bring an authorization letter.'
+                : '';
+            $smsMessage = "Holy Family Parish: Your appointment for {$purposeToSave} has been approved for {$appointmentDateLabel} at {$appointmentTimeLabel}. Appointment ID: {$appointmentLabel}. Please arrive on time. Thank you.{$authorizationReminder}";
+            if ($purposeSelection === 'Request Pre-Cana Seminar Certificate') {
+                sendPreCanaSmsOnce($db, $newId, (int) $auth['user_id'], 'parishioner', $userPhone, $smsMessage);
+            } else {
+                sendSMS($db, (int) $auth['user_id'], $userPhone, $smsMessage);
+            }
         }
     }
 
@@ -357,8 +390,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'PATCH') {
             if ($appointment && $appointment['phone']) {
                 $apptDate = (string) $existing['appointment_date'];
                 $apptTime = (string) $existing['appointment_time'];
+                $authorizationReminder = in_array((string) $existing['purpose'], $certificateRequestPurposes, true)
+                    ? ' If a representative will claim the certificate on your behalf, please bring an authorization letter.'
+                    : '';
                 $smsMessages = [
-                    'Approved' => "Holy Family Parish: Your appointment for {$apptDate} at {$apptTime} has been approved.",
+                    'Approved' => "Holy Family Parish: Your appointment for {$apptDate} at {$apptTime} has been approved.{$authorizationReminder}",
                     'Rejected' => "Holy Family Parish: Your appointment for {$apptDate} at {$apptTime} has been rejected." . ($remarksValue ? " Reason: {$remarksValue}." : ''),
                     'Cancelled' => "Holy Family Parish: Your appointment for {$apptDate} at {$apptTime} has been cancelled.",
                     'Completed' => "Holy Family Parish: Your appointment for {$apptDate} at {$apptTime} has been marked completed.",

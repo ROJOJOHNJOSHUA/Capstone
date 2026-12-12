@@ -8,7 +8,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost/ParishSystem1/server',
+        target: 'http://localhost/ParishSystem1/ParishSystem1/server',
         changeOrigin: true,
         cookieDomainRewrite: 'localhost',
         configure: (proxy) => {

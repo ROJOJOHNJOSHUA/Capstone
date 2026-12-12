@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import DocumentUpload from "./DocumentUpload";
+import HolidayDate, { HolidayLegend } from "./HolidayDate";
 import useParishSchedules from "../../hooks/useParishSchedules";
 import {
   checkAvailability,
@@ -595,6 +596,9 @@ export default function FuneralReservationForm({
                 </div>
                 <div className="grid grid-cols-7 gap-1">
                   {cells.map((value, index) => {
+                    if (value && statuses[value]?.holiday_name) {
+                      return <HolidayDate key={value} date={value} name={statuses[value].holiday_name} />;
+                    }
                     const available = statuses[value]?.status === "available";
                     const selected = date === value;
                     return value ? (
@@ -615,6 +619,7 @@ export default function FuneralReservationForm({
                     );
                   })}
                 </div>
+                <div className="mt-4 flex flex-wrap gap-4 text-xs text-slate-600"><HolidayLegend /></div>
               </div>
               <label className="mb-3 mt-5 block text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">
                 Select Time Slot

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import DocumentUpload from "./DocumentUpload";
+import HolidayDate, { HolidayLegend } from "./HolidayDate";
 import useParishSchedules from "../../hooks/useParishSchedules";
 import {
   checkAvailability,
@@ -570,6 +571,9 @@ export default function PrivateMassReservationForm({
                 </div>
                 <div className="grid grid-cols-7 gap-1">
                   {cells.map((value, index) => {
+                    if (value && statuses[value]?.holiday_name) {
+                      return <HolidayDate key={value} date={value} name={statuses[value].holiday_name} />;
+                    }
                     const available = statuses[value]?.status === "available";
                     const tooSoon = value && value < minimumDate;
                     const selected = date === value;
@@ -591,6 +595,7 @@ export default function PrivateMassReservationForm({
                     );
                   })}
                 </div>
+                <div className="mt-4 flex flex-wrap gap-4 text-xs text-slate-600"><HolidayLegend /></div>
               </div>
             </div>
             {date && (

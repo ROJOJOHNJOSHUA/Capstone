@@ -59,7 +59,7 @@ export default function PriestContact() {
                 maxLength={20}
                 value={contactNumber}
                 onChange={(event) => setContactNumber(event.target.value)}
-                placeholder="09773736816"
+                placeholder="09XXXXXXXXX"
                 autoComplete="tel"
                 aria-label="Priest contact number"
                 className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2"

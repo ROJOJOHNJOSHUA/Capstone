@@ -5,6 +5,7 @@ import DashboardLayout from '../components/layout/DashboardLayout';
 import StatusBadge from '../components/cards/StatusBadge';
 import LoadingSpinner from '../components/forms/LoadingSpinner';
 import Modal from '../components/forms/Modal';
+import HolidayDate, { HolidayLegend } from '../components/forms/HolidayDate';
 import ImagePreviewModal from '../components/forms/ImagePreviewModal';
 import DocumentUpload from '../components/forms/DocumentUpload';
 import MarriageBirthCertificateUpload from '../components/forms/MarriageBirthCertificateUpload';
@@ -1554,7 +1555,7 @@ export default function Reservation() {
                           )}
                         </div>
                         {applied && (
-                          <p className="mb-3 text-xs leading-5 text-slate-500">Filled automatically from the uploaded birth certificate. Use Edit Information to correct anything.</p>
+                          <p className="mb-3 text-xs leading-5 text-slate-500">Check every extracted value for the Bride and Groom. Incorrect or missing information may need manual entry. Click Edit Information to make corrections.</p>
                         )}
                         <div className="grid gap-4 sm:grid-cols-2">
                           {fields.map((field) => (
@@ -1766,6 +1767,9 @@ export default function Reservation() {
                           if (!iso) {
                             return <div key={`empty-${idx}`} className="h-11" />;
                           }
+                          if (dateStatuses[iso]?.holiday_name) {
+                            return <HolidayDate key={iso} date={iso} name={dateStatuses[iso].holiday_name} />;
+                          }
                           const status = dateStatuses[iso]?.status || 'unavailable';
                           const isSelected = form.reservation_date === iso;
                           const isPastOrTooSoon = iso < minDate;
@@ -1796,6 +1800,7 @@ export default function Reservation() {
                       </div>
 
                       <div className="mt-4 flex flex-wrap gap-4 text-xs text-slate-600">
+                        <HolidayLegend />
                         <div className="flex items-center gap-1.5"><span className="inline-block h-3.5 w-3.5 rounded bg-emerald-100 ring-1 ring-emerald-300" /> Available</div>
                         <div className="flex items-center gap-1.5"><span className="inline-block h-3.5 w-3.5 rounded bg-red-100 ring-1 ring-red-300" /> Fully booked</div>
                         <div className="flex items-center gap-1.5"><span className="inline-block h-3.5 w-3.5 rounded bg-slate-100 ring-1 ring-slate-300" /> Not available</div>

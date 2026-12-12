@@ -5,9 +5,11 @@ import DashboardLayout from '../components/layout/DashboardLayout';
 import StatusBadge from '../components/cards/StatusBadge';
 import LoadingSpinner from '../components/forms/LoadingSpinner';
 import Modal from '../components/forms/Modal';
+import HolidayDate, { HolidayLegend } from '../components/forms/HolidayDate';
 import {
   getAppointments,
   createAppointment,
+  checkDuplicateAppointment,
   updateAppointment,
   checkAppointmentAvailability,
   checkAppointmentMonthlyAvailability,
@@ -16,11 +18,7 @@ import {
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 const PURPOSE_OPTIONS = [
-  'Request Certificate of Marriage',
   'Request Pre-Cana Seminar Certificate',
-  'Request Certificate of Baptism',
-  'Request Certificate of Confirmation',
-  'Request Certificate of Death/Burial',
   'Request Correction for Church Record',
   'Request Copy of Church Record',
   'Sacramental Inquiry',
@@ -35,6 +33,7 @@ const APPOINTMENT_SLOT_TIMES = [
   '16:00:00', '16:30:00',
 ];
 const SLOT_UNAVAILABLE_MESSAGE = 'The selected appointment time is no longer available. Please select another time slot.';
+const DUPLICATE_MESSAGE = 'You already have an appointment with the same purpose on this date. Please select a different date or appointment purpose.';
 
 /** Current calendar date in Asia/Manila (YYYY-MM-DD), matching backend parishToday(). */
 function manilaTodayIso() {
@@ -118,6 +117,8 @@ export default function Appointment() {
   const [error, setError] = useState('');
   const [viewing, setViewing] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const [duplicateCheck, setDuplicateCheck] = useState({ key: '', status: 'idle', error: '' });
+  const [duplicateRetry, setDuplicateRetry] = useState(0);
   const submitInProgress = useRef(false);
   const [cancelling, setCancelling] = useState(false);
   const cancelInProgress = useRef(false);
@@ -397,21 +398,50 @@ export default function Appointment() {
   });
 
   const handleDateSelect = (iso) => {
+    if (iso !== form.appointment_date) setDuplicateCheck({ key: '', status: 'idle', error: '' });
     setForm({ ...form, appointment_date: iso, appointment_time: '' });
     if (iso.slice(0, 7) !== calendarMonth) {
       setCalendarMonth(iso.slice(0, 7));
     }
   };
 
-  const updateField = (field, value) => setForm((prev) => ({ ...prev, [field]: value }));
+  const updateField = (field, value) => {
+    const nextPurpose = field === 'purpose'
+      ? (value === OTHER_PURPOSE ? form.custom_purpose.trim() : value)
+      : (field === 'custom_purpose' && form.purpose === OTHER_PURPOSE ? value.trim() : purposeValue);
+    if (nextPurpose !== purposeValue) {
+      setDuplicateCheck({ key: '', status: 'idle', error: '' });
+    }
+    setForm((prev) => ({ ...prev, [field]: value }));
+  };
 
   const purposeValue = form.purpose === OTHER_PURPOSE ? form.custom_purpose.trim() : form.purpose;
+  const duplicateKey = form.appointment_date && purposeValue ? JSON.stringify([form.appointment_date, purposeValue]) : '';
+  const duplicateStatus = !duplicateKey ? 'idle' : duplicateCheck.key === duplicateKey ? duplicateCheck.status : 'checking';
+  const duplicateChecked = duplicateStatus === 'clear' || duplicateStatus === 'duplicate';
+
+  useEffect(() => {
+    if (!duplicateKey) return undefined;
+    let active = true;
+    setDuplicateCheck({ key: duplicateKey, status: 'checking', error: '' });
+    checkDuplicateAppointment({ appointment_date: form.appointment_date, purpose: purposeValue })
+      .then((response) => {
+        if (typeof response.data?.duplicate !== 'boolean') {
+          throw new Error('The appointment duplicate check returned an invalid response.');
+        }
+        if (active) setDuplicateCheck({ key: duplicateKey, status: response.data.duplicate ? 'duplicate' : 'clear', error: '' });
+      })
+      .catch((checkError) => {
+        if (active) setDuplicateCheck({ key: duplicateKey, status: 'error', error: checkError.message || 'Unable to check for duplicate appointments.' });
+      });
+    return () => { active = false; };
+  }, [duplicateKey, duplicateRetry]);
 
   const canContinue = () => {
     if (currentStep === 0) return form.fullname.trim() && form.email.trim() && form.phone.trim() && form.address.trim();
     if (currentStep === 1) return form.purpose && (form.purpose !== OTHER_PURPOSE || form.custom_purpose.trim());
     if (currentStep === 2) {
-      return form.appointment_date && form.appointment_time && slotItems.some((slot) => slot.time === form.appointment_time && slot.status === 'available');
+      return form.appointment_date && form.appointment_time && duplicateChecked && slotItems.some((slot) => slot.time === form.appointment_time && slot.status === 'available');
     }
     return true;
   };
@@ -474,6 +504,7 @@ export default function Appointment() {
     if (submitInProgress.current || submitting) return;
 
     setError('');
+    if (!duplicateChecked) return;
     if (!form.appointment_date || !form.appointment_time) {
       setError('Please select an available time slot.');
       return;
@@ -494,24 +525,33 @@ export default function Appointment() {
         purpose: form.purpose,
         custom_purpose: form.custom_purpose,
       });
+      if (!['Approved', 'Rejected'].includes(response.data.status)) {
+        throw new Error('The appointment was submitted, but its status could not be confirmed. Check your appointment records before trying again.');
+      }
       setSuccessAppointment({
         id: response.data.id,
         appointment_date: form.appointment_date,
         appointment_time: form.appointment_time,
         purpose: purposeValue,
+        status: response.data.status,
       });
-      setMsg('Appointment Successfully Booked! Your appointment has been automatically approved. Please arrive at your selected date and time.');
+      setMsg(response.data.status === 'Rejected'
+        ? `Your appointment request was automatically rejected. ${DUPLICATE_MESSAGE}`
+        : 'Appointment Successfully Booked! Your appointment has been automatically approved. Please arrive at your selected date and time.');
       await refreshMonthlyStatuses(calendarMonth);
       setShowForm(false);
       setCurrentStep(0);
       setForm({ appointment_date: '', appointment_time: '', purpose: '', custom_purpose: '', fullname: user?.fullname || '', email: user?.email || '', phone: user?.phone || '', address: user?.address || '' });
       await load(true);
     } catch (err) {
-      if (err.message === SLOT_UNAVAILABLE_MESSAGE || err.status === 409) {
+      if (err.message === DUPLICATE_MESSAGE) {
+        setDuplicateCheck({ key: duplicateKey, status: 'duplicate', error: '' });
+        setCurrentStep(2);
+      } else if (err.message === SLOT_UNAVAILABLE_MESSAGE || err.status === 409) {
         setForm((prev) => ({ ...prev, appointment_time: '' }));
         setCurrentStep(2);
       }
-      setError(err.message);
+      if (err.message !== DUPLICATE_MESSAGE) setError(err.message);
     } finally {
       setSubmitting(false);
       submitInProgress.current = false;
@@ -567,7 +607,7 @@ export default function Appointment() {
   return (
     <DashboardLayout>
       {msg && (
-        <div className="mb-6 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
+        <div className={`mb-6 rounded-2xl border px-4 py-3 text-sm font-medium ${successAppointment?.status === 'Rejected' ? 'border-red-200 bg-red-50 text-red-700' : 'border-emerald-200 bg-emerald-50 text-emerald-800'}`} role={successAppointment?.status === 'Rejected' ? 'alert' : 'status'}>
           <p>{msg}</p>
           {successAppointment && (
             <dl className="mt-3 grid gap-2 sm:grid-cols-2">
@@ -575,7 +615,7 @@ export default function Appointment() {
               <div><dt className="text-xs font-semibold uppercase tracking-wide">Purpose</dt><dd>{successAppointment.purpose}</dd></div>
               <div><dt className="text-xs font-semibold uppercase tracking-wide">Date</dt><dd>{successAppointment.appointment_date}</dd></div>
               <div><dt className="text-xs font-semibold uppercase tracking-wide">Time</dt><dd>{formatSlotTime(successAppointment.appointment_time)}</dd></div>
-              <div><dt className="text-xs font-semibold uppercase tracking-wide">Status</dt><dd>Approved</dd></div>
+              <div><dt className="text-xs font-semibold uppercase tracking-wide">Status</dt><dd>{successAppointment.status}</dd></div>
             </dl>
           )}
         </div>
@@ -625,6 +665,13 @@ export default function Appointment() {
               <p>The parish is closed Tuesdays. Green dates have viewable slots; red dates are fully booked.</p>
             </div>
             {error && <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</div>}
+            {duplicateStatus === 'checking' && <p role="status" className="text-sm text-slate-600">Checking for duplicate appointments...</p>}
+            {duplicateStatus === 'duplicate' && <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{DUPLICATE_MESSAGE} If submitted, this request will be automatically rejected.</div>}
+            {duplicateStatus === 'error' && (
+              <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
+                {duplicateCheck.error} <button type="button" className="underline" onClick={() => setDuplicateRetry((value) => value + 1)}>Retry</button>
+              </div>
+            )}
           {currentStep === 0 && (
             <section className="rounded-[24px] border border-slate-200 bg-[#f8fafc] p-4 sm:p-5">
             <div className="grid gap-4 sm:grid-cols-2">
@@ -698,6 +745,9 @@ export default function Appointment() {
                     if (!iso) {
                       return <div key={`empty-${idx}`} className="h-9 sm:h-10" />;
                     }
+                    if (dateStatuses[iso]?.holiday_name) {
+                      return <HolidayDate key={iso} date={iso} name={dateStatuses[iso].holiday_name} className="h-9 sm:h-10" />;
+                    }
                     const status = dateStatuses[iso]?.status || 'unavailable';
                     const isSelected = form.appointment_date === iso;
                     const isPast = iso < minDate || status === 'past';
@@ -730,6 +780,7 @@ export default function Appointment() {
                   })}
                 </div>
                 <div className="mt-4 flex flex-wrap gap-4 text-xs text-slate-600">
+                  <HolidayLegend />
                   <div className="flex items-center gap-1.5">
                     <span className="inline-block h-3.5 w-3.5 rounded border border-emerald-300 bg-emerald-100" />
                     Available
@@ -847,9 +898,9 @@ export default function Appointment() {
           <div className="flex flex-col-reverse gap-3 border-t border-slate-200 pt-4 sm:flex-row sm:justify-end">
             {currentStep > 0 && <button type="button" className="btn-outline sm:min-w-32" onClick={backStep}>Back / Edit</button>}
             {currentStep < APPOINTMENT_REVIEW_STEP ? (
-              <button type="button" className="btn-primary sm:min-w-36" onClick={nextStep}>{currentStep === 2 ? 'Continue to Review' : 'Continue'}</button>
+              <button type="button" className="btn-primary sm:min-w-36" onClick={nextStep} disabled={currentStep === 2 && !canContinue()}>{currentStep === 2 ? 'Continue to Review' : 'Continue'}</button>
             ) : (
-              <button type="button" className="btn-primary sm:min-w-36" onClick={handleSubmit} disabled={submitting} aria-label="Submit appointment request">{submitting ? 'Submitting...' : 'Submit Request'}</button>
+              <button type="button" className="btn-primary sm:min-w-36" onClick={handleSubmit} disabled={submitting || !duplicateChecked} aria-label="Submit appointment request">{submitting ? 'Submitting...' : 'Submit Request'}</button>
             )}
           </div>
           </div>
@@ -947,9 +998,15 @@ export default function Appointment() {
                 <p className="mt-1 font-medium text-[#2f2a22]">{formatSlotTime(viewing.appointment_time || '')}</p>
               </div>
             </div>
+            {viewing.status === 'Rejected' && viewing.remarks && (
+              <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-red-700">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.16em]">Rejection reason</p>
+                <p className="mt-1">{viewing.remarks}</p>
+              </div>
+            )}
             <div className="rounded-xl border border-[#f1e9da] p-3 text-[#5b5344]">
               <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#9a8666]">Office hours</p>
-              <p className="mt-1">Monday and Wednesday–Sunday, 8:00–11:00 AM and 1:00–5:00 PM. The parish is closed Tuesdays. Please bring a valid ID and any supporting documents for your request.</p>
+              <p className="mt-1">Monday and Wednesday–Sunday, 8:00–11:00 AM and 1:00–5:00 PM. The parish is closed Tuesdays.{viewing.status !== 'Rejected' && ' Please bring a valid ID and any supporting documents for your request.'}</p>
             </div>
           </div>
         )}

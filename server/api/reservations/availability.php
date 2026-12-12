@@ -176,6 +176,7 @@ if ($month !== '') {
             $capacity
         );
         $dateInfo = reservationDateStatus($slotItems, $day, $now);
+        $dateInfo['holiday_name'] = implode(', ', parishHolidayNamesInRows($dayClosures, $day));
         if (!$scheduleSlots && $day < $now->format('Y-m-d')) $dateInfo['status'] = 'past';
         $dates[$day] = $dateInfo;
     }

@@ -23,6 +23,8 @@ import Dashboard from './pages/Dashboard';
 import MakeRequest from './pages/MakeRequest';
 import Reservation from './pages/Reservation';
 import Appointment from './pages/Appointment';
+import CertificateRequests from './pages/CertificateRequests';
+import AdminCertificateRequests from './pages/admin/AdminCertificateRequests';
 
 // Shared authenticated pages (any role)
 import Profile from './pages/Profile';
@@ -177,6 +179,14 @@ export default function App() {
           </UserRoute>
         }
       />
+      <Route
+        path="/certificate-requests"
+        element={
+          <UserRoute>
+            <CertificateRequests />
+          </UserRoute>
+        }
+      />
 
       {/* ── Shared authenticated routes (any role) ─────────────────── */}
       <Route
@@ -233,6 +243,14 @@ export default function App() {
         element={
           <AdminRoute>
             <AdminAppointments />
+          </AdminRoute>
+        }
+      />
+      <Route
+        path="/admin/certificate-requests"
+        element={
+          <AdminRoute>
+            <AdminCertificateRequests />
           </AdminRoute>
         }
       />

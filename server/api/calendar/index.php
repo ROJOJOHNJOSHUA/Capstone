@@ -98,6 +98,34 @@ try {
         ];
     }
 
+    $certificateRequests = $db->prepare(
+        "SELECT c.id, c.certificate_type, c.claiming_date, c.status,
+                c.fullname, c.phone, u.email
+         FROM certificate_requests c
+         INNER JOIN users u ON u.id = c.user_id
+         WHERE c.status = 'Approved'
+           AND c.claiming_date >= ?
+         ORDER BY c.claiming_date, c.id"
+    );
+    $certificateRequests->execute([$today]);
+    foreach ($certificateRequests->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $events[] = [
+            'id' => 'certificate-request-' . (int) $row['id'],
+            'kind' => 'certificate_request',
+            'record_id' => (int) $row['id'],
+            'record_label' => 'CRT-' . str_pad((string) $row['id'], 5, '0', STR_PAD_LEFT),
+            'type' => 'Certificate Request',
+            'certificate_type' => $row['certificate_type'],
+            'date' => $row['claiming_date'],
+            'time' => null,
+            'status' => $row['status'],
+            'name' => $row['fullname'],
+            'purpose' => $row['certificate_type'],
+            'email' => $row['email'],
+            'phone' => $row['phone'],
+        ];
+    }
+
     usort($events, static fn (array $a, array $b): int => strcmp($a['date'] . ' ' . $a['time'], $b['date'] . ' ' . $b['time']));
     successResponse(['events' => $events, 'timezone' => 'Asia/Manila', 'today' => $today]);
 } catch (Throwable $e) {

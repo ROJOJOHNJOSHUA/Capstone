@@ -483,7 +483,16 @@ export const getAppointments = (status) =>
   api.get('/appointments/index.php', { params: status ? { status } : {} });
 export const getParishCalendar = () => api.get('/calendar/index.php');
 export const createAppointment = (data) => api.post('/appointments/index.php', data);
+export const checkDuplicateAppointment = (data) => api.post('/appointments/duplicate.php', data);
 export const updateAppointment = (data) => api.patch('/appointments/index.php', data);
+export const getCertificateRequests = (status) =>
+  api.get('/certificate-requests/index.php', { params: status ? { status } : {} });
+export const createCertificateRequest = (data) =>
+  api.post('/certificate-requests/index.php', data);
+export const updateCertificateRequest = (data) =>
+  api.patch('/certificate-requests/index.php', data);
+export const checkCertificateRequestMonthlyAvailability = (month) =>
+  api.get('/certificate-requests/availability.php', { params: { month } });
 export const checkAppointmentAvailability = (date) =>
   api.get('/appointments/availability.php', { params: { date } });
 export const checkAppointmentMonthlyAvailability = (month) =>

@@ -2,8 +2,8 @@
 -- Database: holy_family_parish
 --
 -- Single source of truth for the production database schema.
--- A fresh import of this file creates the complete database without
--- running incremental migrations.
+-- A fresh import creates the schema. Run add_parish_holidays_2026_2027.sql
+-- afterward to install the requested editable, non-recurring closure dates.
 --
 -- Modules included:
 --   Authentication (users)
@@ -13,6 +13,7 @@
 --   SMS (sms_logs)
 --   Parish Records
 --   Reports (supported by indexes on status, dates, and foreign keys)
+--   Certificate Requests
 --
 -- Migrations merged:
 --   add_notifications.sql
@@ -135,6 +136,38 @@ CREATE TABLE IF NOT EXISTS appointments (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------------
+-- Certificate Requests
+-- Date-only claims; no appointment time or appointment slot is consumed.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS certificate_requests (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  fullname VARCHAR(150) NOT NULL,
+  phone VARCHAR(20) NOT NULL,
+  address TEXT NULL,
+  certificate_type ENUM(
+    'Certificate of Marriage',
+    'Certificate of Death/Burial',
+    'Certificate of Baptism',
+    'Certificate of Confirmation'
+  ) NOT NULL,
+  claiming_date DATE NOT NULL,
+  status ENUM('Pending', 'Approved', 'Completed', 'Cancelled') NOT NULL DEFAULT 'Pending',
+  remarks TEXT NULL,
+  approved_at TIMESTAMP NULL DEFAULT NULL,
+  cancelled_at TIMESTAMP NULL DEFAULT NULL,
+  completed_at TIMESTAMP NULL DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NULL DEFAULT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  INDEX idx_certificate_requests_user (user_id),
+  INDEX idx_certificate_requests_status (status),
+  INDEX idx_certificate_requests_claiming_date (claiming_date),
+  INDEX idx_certificate_requests_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------------
 -- Notifications
 -- idx_notifications_read (user_id, is_read) supports unread-count queries
 -- ---------------------------------------------------------------------------
@@ -228,6 +261,15 @@ CREATE TABLE IF NOT EXISTS sms_logs (
   INDEX idx_sms_logs_created (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Logs all SMS attempts via TextBee provider';
 
+CREATE TABLE IF NOT EXISTS appointment_sms_dispatches (
+  appointment_id INT NOT NULL,
+  recipient ENUM('parishioner', 'priest') NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (appointment_id, recipient),
+  CONSTRAINT fk_appointment_sms_dispatches_appointment
+    FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- ---------------------------------------------------------------------------
 -- Password Reset OTPs
 -- One active OTP per user for SMS-based password resets.
@@ -318,6 +360,12 @@ CREATE TABLE IF NOT EXISTS parish_closure_services (
   INDEX idx_parish_closure_services_service (service_type, closure_id),
   CONSTRAINT fk_parish_closure_services_closure
     FOREIGN KEY (closure_id) REFERENCES parish_closures(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS parish_holiday_seed (
+  original_date DATE NOT NULL PRIMARY KEY,
+  closure_id INT UNSIGNED NULL,
+  FOREIGN KEY (closure_id) REFERENCES parish_closures(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS organizational_members (
